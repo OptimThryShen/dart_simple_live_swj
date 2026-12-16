@@ -142,6 +142,7 @@ Widget buildControls(
         _buildLiveSubtitleOverlay(videoState.context, controller),
         _buildNormalBottomBar(
           controller,
+          pixelRatio: MediaQuery.devicePixelRatioOf(videoState.context),
           isPortrait: isPortrait,
           volumeButtonKey: volumeButtonKey,
         ),
@@ -724,6 +725,7 @@ Widget _buildSmallWindowBottomBar(
 
 Widget _buildNormalBottomBar(
   LiveRoomController controller, {
+  required double pixelRatio,
   required bool isPortrait,
   required GlobalKey volumeButtonKey,
 }) {
@@ -850,6 +852,12 @@ Widget _buildNormalBottomBar(
                   color: Colors.white,
                   size: 24,
                 ),
+              ),
+            if (controller.nativeFullscreenAvailable && !isPortrait)
+              IconButton(
+                tooltip: '原生全屏（实验） · Esc 返回 · D 弹幕 · 空格 暂停',
+                onPressed: () => controller.openNativeFullscreen(pixelRatio),
+                icon: const Icon(Icons.speed, color: Colors.white),
               ),
             IconButton(
               onPressed: controller.enterFullScreen,

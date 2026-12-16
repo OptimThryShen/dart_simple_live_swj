@@ -23,6 +23,7 @@ import 'package:simple_live_app/models/db/follow_user.dart';
 import 'package:simple_live_app/models/db/follow_user_tag.dart';
 import 'package:simple_live_app/models/db/history.dart';
 import 'package:simple_live_app/modules/live_room/player/player_controller.dart';
+import 'package:simple_live_app/modules/live_room/player/slnp_bridge.dart';
 import 'package:simple_live_app/modules/live_room/listen_live_page.dart';
 import 'package:simple_live_app/modules/live_room/live_status_refresh_policy.dart';
 import 'package:simple_live_app/modules/live_room/widgets/live_contribution_rank_panel.dart';
@@ -80,6 +81,9 @@ class LiveRoomController extends PlayerController
   int get playbackLoadGeneration => _loadGeneration;
 
   int _playbackMediaGeneration = 0;
+  LinuxNativePlayer? _nativePlayer;
+  bool _nativeOwnsPlayback = false;
+  bool get nativeFullscreenAvailable => LinuxNativePlayer.supported;
 
   @override
   int get playbackMediaGeneration => _playbackMediaGeneration;
@@ -835,7 +839,8 @@ class LiveRoomController extends PlayerController
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => chatScrollToBottom(),
     );
-    if (!liveStatus.value || (isBackground && !_allowBackgroundPlayback)) {
+    if (!liveStatus.value ||
+        (isBackground && !_allowBackgroundPlayback && !_nativeOwnsPlayback)) {
       return;
     }
     for (var item in batch) {
@@ -870,8 +875,13 @@ class LiveRoomController extends PlayerController
     );
 
     void emit() {
+      if (!liveStatus.value) return;
+      if (_nativeOwnsPlayback) {
+        // Same dedupe, shielding, color and site-specific delay as Flutter.
+        _nativePlayer?.comment(msg.message, color.toARGB32());
+        return;
+      }
       if (!showDanmakuState.value ||
-          !liveStatus.value ||
           (isBackground && !_allowBackgroundPlayback)) {
         return;
       }
@@ -1330,6 +1340,7 @@ class LiveRoomController extends PlayerController
     await _runAutoExitStep("取消自动画中画", cancelAutoPipOnLeave);
     await _runAutoExitStep("停止后台播放服务", stopBackgroundPlaybackService);
     await _runAutoExitStep("停止弹幕", liveDanmaku.stop);
+    await _runAutoExitStep("退出原生全屏", _cancelNativePlayback);
     await _runAutoExitStep("停止播放器", player.stop);
     await _runAutoExitStep("释放唤醒锁", WakelockPlus.disable);
     // 定时关闭属于"正常收播"而非意外中断：清掉恢复标记，
@@ -1563,6 +1574,7 @@ class LiveRoomController extends PlayerController
   @override
   void onClose() async {
     _roomDisposed = true;
+    unawaited(_cancelNativePlayback());
     clearTransientPlayerOverlays();
     _loadGeneration += 1;
     _cancelListenExitTimer();
@@ -1741,6 +1753,7 @@ class LiveRoomController extends PlayerController
   /// 加载直播间信息
   void loadData() async {
     final loadGeneration = ++_loadGeneration;
+    unawaited(_cancelNativePlayback());
     final targetSite = site;
     final targetRoomId = roomId;
     final loadStopwatch = Stopwatch()..start();
@@ -2029,8 +2042,94 @@ class LiveRoomController extends PlayerController
     await setPlayer();
   }
 
+  Future<void> _cancelNativePlayback() async {
+    final session = _nativePlayer;
+    _nativePlayer = null;
+    _nativeOwnsPlayback = false;
+    await session?.close();
+  }
+
+  /// Opt-in X11 fullscreen. Keep Flutter playing until native video is ready;
+  /// then release its decoder and connection instead of playing two streams.
+  Future<void> openNativeFullscreen(double scale) async {
+    if (!nativeFullscreenAvailable || _nativePlayer != null ||
+        _roomDisposed || _roomSwitching || isPlayerClosing ||
+        _autoExitCompleting || _playerReopeningFuture != null ||
+        listenMode.value || !liveStatus.value || !player.state.playing ||
+        currentLineIndex < 0 || currentLineIndex >= playUrls.length) {
+      return;
+    }
+    final load = _loadGeneration;
+    final media = _playbackMediaGeneration;
+    final session = LinuxNativePlayer();
+    _nativePlayer = session;
+    bool current() => identical(_nativePlayer, session) &&
+        _isCurrentLoad(load) && _playbackMediaGeneration == media &&
+        !isPlayerClosing && !_autoExitCompleting;
+    final settings = AppSettingsController.instance;
+    var url = playUrls[currentLineIndex];
+    if (settings.playerForceHttps.value) {
+      url = url.replaceAll('http://', 'https://');
+    }
+    try {
+      await session.prepare(
+        url: url,
+        headers: playHeaders ?? const <String, String>{},
+        fontPixels: (settings.danmuSize.value * scale).round(),
+        fontWeight: settings.danmuFontWeight.value * 100,
+        durationMs: settings.danmuSpeed.value.toInt() * 1000,
+        opacityPermille: (settings.danmuOpacity.value * 1000).round(),
+        rows: settings.danmuLineCount.value,
+        areaPermille: (settings.danmuArea.value * 1000).round(),
+        topPixels: (settings.danmuTopMargin.value * scale).round(),
+        bottomPixels: (settings.danmuBottomMargin.value * scale).round(),
+        volume: player.state.volume.round(),
+        hardware: settings.hardwareDecode.value,
+        visible: showDanmakuState.value,
+      );
+      if (!current() || !player.state.playing || !liveStatus.value) return;
+      _nativeOwnsPlayback = true;
+      _playbackWatchdog?.cancel();
+      danmakuController?.clear();
+      await player.stop();
+      if (!current()) return;
+      final result = await session.takeAndWait();
+      if (result != 0 && current()) {
+        SmartDialog.showToast('原生播放已中断，正在恢复普通播放器');
+      }
+    } catch (_) {
+      if (current()) SmartDialog.showToast('原生全屏不可用，使用普通播放器');
+    } finally {
+      await session.close();
+      if (identical(_nativePlayer, session)) {
+        final restore = current() && _nativeOwnsPlayback && liveStatus.value;
+        _nativePlayer = null;
+        _nativeOwnsPlayback = false;
+        _windowBlurredAt = null;
+        _backgroundedAt = null;
+        if (restore) {
+          try {
+            // Live URLs expire. Re-resolve the selected quality/line on return.
+            await _reloadPlayUrls(silent: true);
+          } catch (_) {
+            // The existing URL may still work if the lookup is unavailable.
+          }
+          if (_isCurrentLoad(load) && _playbackMediaGeneration == media &&
+              _nativePlayer == null && !isPlayerClosing && !_autoExitCompleting) {
+            try {
+              await initPlaylist();
+            } catch (_) {
+              if (_isCurrentLoad(load)) SmartDialog.showToast('请刷新直播间以恢复播放');
+            }
+          }
+        }
+      }
+    }
+  }
+
   Future<void> initPlaylist() async {
     final loadGeneration = _loadGeneration;
+    if (_nativePlayer != null) await _cancelNativePlayback();
     if (_roomDisposed ||
         currentLineIndex < 0 ||
         currentLineIndex >= playUrls.length) {
@@ -2179,7 +2278,7 @@ class LiveRoomController extends PlayerController
       site.id == Constant.kHuya || site.id == Constant.kDouyu;
 
   bool _isPlaybackEventCurrent(int loadGeneration, int mediaGeneration) {
-    return _isCurrentLoad(loadGeneration) &&
+    return !_nativeOwnsPlayback && _isCurrentLoad(loadGeneration) &&
         mediaGeneration == _playbackMediaGeneration;
   }
 
@@ -3800,6 +3899,7 @@ class LiveRoomController extends PlayerController
         CurrentRoomService.instance.setRoom(currentSite, currentRoomId);
         _roomDisposed = false;
         _loadGeneration += 1;
+        if (_nativePlayer != null) await _cancelNativePlayback();
         tempMutedUsers.clear();
         danmakuViewportHeight.value = 0;
 
@@ -3951,7 +4051,7 @@ ${errorStackTrace ?? ""}''');
     required Duration? previousPosition,
   }) async {
     final loadGeneration = _loadGeneration;
-    if (since == null ||
+    if (_nativeOwnsPlayback || since == null ||
         previousPosition == null ||
         !liveStatus.value ||
         currentLineIndex < 0 ||
@@ -3962,7 +4062,7 @@ ${errorStackTrace ?? ""}''');
       return;
     }
     await Future.delayed(const Duration(milliseconds: 1200));
-    if (!_isCurrentLoad(loadGeneration) || isBackground) {
+    if (!_isCurrentLoad(loadGeneration) || isBackground || _nativeOwnsPlayback) {
       return;
     }
     var currentPosition = _lastKnownPlayerPosition;
@@ -4105,6 +4205,7 @@ ${errorStackTrace ?? ""}''');
   }
 
   Future<void> _refreshPlayerFromWatchdog() async {
+    if (_nativeOwnsPlayback) return;
     // Windows 后台/最小化期间栅格停摆，此时重开播放器会与纹理管线竞态
     // （回前台整窗冻结），挂起到回前台由 _recoverPlaybackAfterForeground 统一恢复
     if (Platform.isWindows && isBackground) {

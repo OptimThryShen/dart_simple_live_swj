@@ -57,6 +57,24 @@ pkg_check_modules(GTK REQUIRED IMPORTED_TARGET gtk+-3.0)
 # Application build; see runner/CMakeLists.txt.
 add_subdirectory("runner")
 
+# Optional, independent X11 renderer. Missing development packages leave the
+# existing Flutter player and its bundle untouched. On Ubuntu/Mint install
+# libmpv-dev libepoxy-dev libx11-dev libxpresent-dev libxrandr-dev libpango1.0-dev.
+option(SIMPLE_LIVE_NATIVE_PLAYER "Build optional native Linux fullscreen player" ON)
+if(SIMPLE_LIVE_NATIVE_PLAYER)
+  pkg_check_modules(NATIVE_PLAYER QUIET IMPORTED_TARGET
+    mpv>=1.109 epoxy x11 xpresent xrandr pangocairo)
+  if(NATIVE_PLAYER_FOUND)
+    find_package(Threads REQUIRED)
+    add_executable(simple_live_native runner/slnp_main.cc)
+    target_compile_features(simple_live_native PRIVATE cxx_std_17)
+    target_compile_options(simple_live_native PRIVATE -Wall -Wextra)
+    target_link_libraries(simple_live_native PRIVATE PkgConfig::NATIVE_PLAYER Threads::Threads)
+  else()
+    message(STATUS "Native X11 player dependencies unavailable; keeping Flutter fullscreen")
+  endif()
+endif()
+
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)
 
@@ -93,6 +111,10 @@ set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}/lib")
 
 install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)
+if(TARGET simple_live_native)
+  install(TARGETS simple_live_native RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
+    COMPONENT Runtime)
+endif()
 
 install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   COMPONENT Runtime)

@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-3.0-only
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+/// The native companion lives beside the Linux runner. Only its private stdin
+/// pipe receives the stream URL, HTTP headers and already-filtered messages.
+/// No shell, on-disk queue, localhost RPC listener or separate account store.
+class LinuxNativePlayer {
+  LinuxNativePlayer({String? executable})
+    : _executable = executable ?? _bundledExecutable;
+
+  static String get _bundledExecutable =>
+      '${File(Platform.resolvedExecutable).parent.path}/simple_live_native';
+
+  static final bool supported =
+      Platform.isLinux &&
+      (Platform.environment['DISPLAY'] ?? '').isNotEmpty &&
+      File(_bundledExecutable).existsSync();
+
+  final String _executable;
+  Process? _child;
+  bool _closed = false;
+  bool _taken = false;
+  bool _sending = false;
+  int _inFlight = 0;
+
+  static String _encode(String text) => base64Encode(utf8.encode(text));
+
+  Future<void> prepare({
+    required String url,
+    required Map<String, String> headers,
+    required int fontPixels,
+    required int fontWeight,
+    required int durationMs,
+    required int opacityPermille,
+    required int rows,
+    required int areaPermille,
+    required int topPixels,
+    required int bottomPixels,
+    required int volume,
+    required bool hardware,
+    required bool visible,
+  }) async {
+    final uri = Uri.tryParse(url);
+    if (_closed ||
+        _child != null ||
+        uri == null ||
+        uri.host.isEmpty ||
+        !const {'http', 'https'}.contains(uri.scheme) ||
+        utf8.encode(url).length > 32768 ||
+        url.contains(RegExp(r'[\x00-\x1f\x7f]'))) {
+      throw const FormatException('Unsupported native playback request');
+    }
+    final request = StringBuffer()
+      ..writeln(
+        [
+          'SLNP1',
+          fontPixels.clamp(6, 256),
+          fontWeight.clamp(100, 900),
+          durationMs.clamp(1000, 120000),
+          opacityPermille.clamp(0, 1000),
+          rows.clamp(0, 40),
+          areaPermille.clamp(0, 1000),
+          topPixels.clamp(0, 16384),
+          bottomPixels.clamp(0, 16384),
+          volume.clamp(0, 130),
+          hardware ? 1 : 0,
+          visible ? 1 : 0,
+        ].join('\t'),
+      );
+    for (final entry in headers.entries) {
+      if (entry.value.isEmpty) continue;
+      if (!RegExp(r'^[a-zA-Z0-9_-]{1,128}$').hasMatch(entry.key) ||
+          entry.value.contains(RegExp(r'[\x00-\x1f\x7f]')) ||
+          utf8.encode(entry.value).length > 32768) {
+        throw const FormatException('Unsupported native playback header');
+      }
+      request.writeln('H\t${entry.key}\t${_encode(entry.value)}');
+    }
+    request.writeln('OPEN\t${_encode(url)}');
+    if (request.length > 131072 || headers.length > 64) {
+      throw const FormatException('Native playback request too large');
+    }
+
+    final process = await Process.start(
+      _executable,
+      const [],
+      runInShell: false,
+    );
+    _child = process;
+    // Drain both pipes even if the user changes room during startup. Do not
+    // print decoder/backend diagnostics: they can contain expiring URLs.
+    unawaited(process.stderr.drain<void>());
+    final ready = Completer<bool>();
+    process.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen(
+          (line) {
+            if (line == 'READY' && !ready.isCompleted) ready.complete(true);
+          },
+          onError: (Object _) {
+            if (!ready.isCompleted) ready.complete(false);
+          },
+          onDone: () {
+            if (!ready.isCompleted) ready.complete(false);
+          },
+        );
+    unawaited(process.stdin.done.then<void>((_) {}, onError: (Object _) {}));
+    if (_closed) {
+      process.kill();
+      await process.exitCode;
+      throw StateError('Cancelled while spawning');
+    }
+    try {
+      process.stdin.write(request.toString());
+      await process.stdin.flush().timeout(const Duration(seconds: 4));
+      if (!await ready.future.timeout(const Duration(seconds: 12)) || _closed) {
+        throw StateError('Native video unavailable');
+      }
+    } catch (_) {
+      await close();
+      rethrow;
+    }
+  }
+
+  /// Do not open the window or unmute the child before the Flutter player
+  /// has stopped. A failed start therefore leaves the original video intact.
+  Future<int> takeAndWait() async {
+    final p = _child;
+    if (_closed || p == null || _taken) throw StateError('No native player');
+    p.stdin.writeln('TAKE');
+    await p.stdin.flush();
+    _taken = true;
+    return p.exitCode;
+  }
+
+  void comment(String text, int rgb) {
+    final p = _child;
+    if (!_taken ||
+        _closed ||
+        p == null ||
+        text.isEmpty ||
+        text.length > 4096 ||
+        _inFlight >= 128)
+      return;
+    final bytes = utf8.encode(text);
+    if (bytes.length > 4096) return;
+    try {
+      p.stdin.writeln('D\t${rgb & 0xffffff}\t${base64Encode(bytes)}');
+      ++_inFlight;
+      if (!_sending) unawaited(_flushComments(p));
+    } catch (_) {
+      unawaited(close());
+    }
+  }
+
+  Future<void> _flushComments(Process p) async {
+    _sending = true;
+    try {
+      while (_inFlight > 0 && !_closed) {
+        final sent = _inFlight;
+        await p.stdin.flush().timeout(const Duration(seconds: 3));
+        _inFlight -= sent;
+      }
+    } catch (_) {
+      unawaited(close());
+    } finally {
+      _sending = false;
+    }
+  }
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    final p = _child;
+    if (p == null) return;
+    try {
+      p.stdin.writeln('QUIT');
+      await p.stdin.close().timeout(const Duration(milliseconds: 350));
+    } catch (_) {
+      // A crash, Esc or WM_DELETE_WINDOW can close the pipe first.
+    }
+    try {
+      await p.exitCode.timeout(const Duration(seconds: 2));
+    } on TimeoutException {
+      p.kill(ProcessSignal.sigkill);
+      await p.exitCode;
+    }
+  }
+}

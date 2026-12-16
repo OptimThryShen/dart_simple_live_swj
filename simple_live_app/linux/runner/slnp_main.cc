@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Optional Linux/X11 fullscreen companion. Build without Flutter:
+// c++ -O2 -std=c++17 -pthread slnp_main.cc -o simple_live_native $(pkg-config --cflags --libs mpv epoxy x11 xpresent xrandr pangocairo)
+// Escape/Q/right click: return to Simple Live. Space: pause. D: comments.
+// M: mute. Up/Down: session volume. No display-mode or desktop changes.
+#include "slnp_overlay.h"
+
+#include <epoxy/egl.h>
+#include <X11/Xatom.h>
+#include <X11/Xutil.h>
+#include <X11/extensions/Xpresent.h>
+#include <X11/extensions/Xrandr.h>
+#include <X11/keysym.h>
+#include <mpv/client.h>
+#include <mpv/render_gl.h>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <chrono>
+#include <clocale>
+#include <csignal>
+#include <cstdio>
+#include <cstring>
+
+namespace slnp {
+using Clock = std::chrono::steady_clock;
+static double now_ms() {
+  return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
+}
+
+// A pipe can split a UTF-8 message or deliver many commands in one read.
+// Bound the unfinished line as well as the number of commands per tick.
+class Pipe {
+ public:
+  Pipe() {
+    const int f = fcntl(STDIN_FILENO, F_GETFL);
+    require(f >= 0 && fcntl(STDIN_FILENO, F_SETFL, f | O_NONBLOCK) == 0);
+  }
+  bool next(std::string& line) {
+    for (;;) {
+      const size_t n = bytes_.find('\n');
+      if (n != std::string::npos) {
+        require(n <= kMaxLine);
+        line.assign(bytes_, 0, n);
+        bytes_.erase(0, n + 1);
+        return true;
+      }
+      require(bytes_.size() <= kMaxLine);
+      char buf[4096];
+      ssize_t got = read(STDIN_FILENO, buf, sizeof(buf));
+      if (got > 0) bytes_.append(buf, got);
+      else if (got == 0) { eof = true; return false; }
+      else if (errno == EAGAIN || errno == EWOULDBLOCK) return false;
+      else require(errno == EINTR);
+    }
+  }
+  Request handshake() {
+    Request r;
+    std::string line;
+    const double deadline = now_ms() + 5000;
+    while (!eof && now_ms() < deadline) {
+      if (next(line)) {
+        if (r.consume(line)) return r;
+      } else if (!eof) {
+        pollfd fd{STDIN_FILENO, POLLIN, 0};
+        poll(&fd, 1, 100);
+      }
+    }
+    throw std::runtime_error("handshake timeout");
+  }
+  bool eof = false;
+ private:
+  std::string bytes_;
+};
+
+// One process, one EGL context, one rendering thread for the entire lifetime
+// of mpv_render_context. Only the cached video texture and glyph quads are
+// composited on a display tick; libmpv is called only for new video frames.
+class Player {
+ public:
+  explicit Player(const Settings& settings)
+      : overlay_(std::make_unique<Overlay>(settings)), volume_(settings.volume) {}
+  Player(const Player&) = delete;
+  Player& operator=(const Player&) = delete;
+
+  ~Player() {
+    if (render_) {
+      mpv_render_context_set_update_callback(render_, nullptr, nullptr);
+      mpv_render_context_free(render_);
+    }
+    if (mpv_) {
+      mpv_set_wakeup_callback(mpv_, nullptr, nullptr);
+      mpv_terminate_destroy(mpv_);
+    }
+    if (wake_ >= 0) close(wake_);
+    if (egl_ != EGL_NO_DISPLAY) {
+      if (gl_ != EGL_NO_CONTEXT) {
+        overlay_.reset();
+        if (fbo_) glDeleteFramebuffers(1, &fbo_);
+        if (video_) glDeleteTextures(1, &video_);
+        eglMakeCurrent(egl_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        eglDestroyContext(egl_, gl_);
+      }
+      if (surface_ != EGL_NO_SURFACE) eglDestroySurface(egl_, surface_);
+      eglTerminate(egl_);
+    }
+    if (window_) XDestroyWindow(display_, window_);
+    if (colormap_) XFreeColormap(display_, colormap_);
+    if (display_) XCloseDisplay(display_);
+  }
+
+  void init(const Request& request) {
+    create_window();
+    wake_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    require(wake_ >= 0);
+    mpv_ = mpv_create();
+    require(mpv_);
+    option("config", "no");
+    option("load-scripts", "no");
+    option("ytdl", "no");
+    option("terminal", "no");
+    option("input-default-bindings", "no");
+    option("vo", "libmpv");
+    option("hwdec", request.settings.hardware ? "auto-safe" : "no");
+    option("video-sync", "audio");
+    // Mesa's CPU-only llvmpipe backend can leave the multipass video FBO
+    // black under Xvfb. Keep normal libmpv rendering on real GPUs.
+    const auto* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    if (renderer && std::strstr(renderer, "llvmpipe")) option("gpu-dumb-mode", "yes");
+    option("mute", "yes");  // unmute only after the parent confirms handoff
+    option("volume", std::to_string(volume_).c_str());
+    if (!request.headers.empty()) {
+      std::vector<mpv_node> fields(request.headers.size());
+      for (size_t i = 0; i < fields.size(); ++i) {
+        fields[i].format = MPV_FORMAT_STRING;
+        fields[i].u.string = const_cast<char*>(request.headers[i].c_str());
+      }
+      mpv_node_list list{static_cast<int>(fields.size()), fields.data(), nullptr};
+      mpv_node root{};
+      root.format = MPV_FORMAT_NODE_ARRAY;
+      root.u.list = &list;
+      require(mpv_set_option(mpv_, "http-header-fields", MPV_FORMAT_NODE, &root) >= 0);
+    }
+    require(mpv_initialize(mpv_) >= 0);
+    mpv_opengl_init_params gl_init{[](void*, const char* name) -> void* {
+      return reinterpret_cast<void*>(eglGetProcAddress(name));
+    }, nullptr};
+    mpv_render_param params[] = {
+        {MPV_RENDER_PARAM_API_TYPE, const_cast<char*>(MPV_RENDER_API_TYPE_OPENGL)},
+        {MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &gl_init},
+        {MPV_RENDER_PARAM_X11_DISPLAY, display_},
+        {MPV_RENDER_PARAM_INVALID, nullptr}};
+    require(mpv_render_context_create(&render_, mpv_, params) == 0);
+    // Some libmpv builds publish video-out-params only after the first
+    // render. Service that request immediately, even before size is known.
+    resize_video(64, 64);
+    mpv_set_wakeup_callback(mpv_, wake, this);
+    mpv_render_context_set_update_callback(render_, wake, this);
+    require(mpv_observe_property(mpv_, 1, "video-out-params", MPV_FORMAT_NODE) >= 0);
+    const char* args[] = {"loadfile", request.url.c_str(), "replace", nullptr};
+    require(mpv_command_async(mpv_, 1, args) >= 0);
+  }
+
+  int run(Pipe& pipe, bool stats) {
+    const double startup = now_ms();
+    double next_fallback = startup;
+    double last_present = startup;
+    bool pending_video = false;
+    while (!quit_) {
+      std::string line;
+      for (int i = 0; i < 128 && pipe.next(line); ++i) command(line);
+      if (pipe.eof || quit_) break;
+      uint64_t count;
+      while (read(wake_, &count, sizeof(count)) > 0) {}
+      pump_mpv();
+      if (quit_) break;
+      if (mpv_render_context_update(render_) & MPV_RENDER_UPDATE_FRAME) pending_video = true;
+      if (pending_video && video_w_ > 0 && video_h_ > 0) {
+        render_video();
+        pending_video = false;
+      }
+      if (started_ && frames_ && !ready_) {
+        ready_ = true;
+        std::puts("READY");
+        std::fflush(stdout);
+      }
+      const double now = now_ms();
+      if (!active_ && now - startup > 14000) return 3;
+      bool tick = pump_x11();
+      if (tick) last_present = now;
+      // XPresent follows the window's actual output. If unavailable or stalled,
+      // pace from the active RandR mode, never from the video FPS.
+      if (active_ && (!present_ || now - last_present > 100) && now >= next_fallback) {
+        tick = true;
+        next_fallback = now + fallback_ms_;
+      }
+      if (tick && active_ && !quit_) {
+        const double t = (paused_ ? pause_at_ : now) - frozen_ms_;
+        const bool moving = !paused_ && overlay_->advance(width_, height_, t);
+        if (moving || dirty_) present(t);
+      }
+      if (quit_) break;
+      pollfd fds[] = {{STDIN_FILENO, POLLIN, 0}, {ConnectionNumber(display_), POLLIN, 0},
+                      {wake_, POLLIN, 0}};
+      const int timeout = !active_ || (present_ && now - last_present <= 100)
+          ? 25 : static_cast<int>(std::clamp(std::ceil(next_fallback - now_ms()), 0., 25.));
+      if (!XPending(display_)) poll(fds, 3, timeout);
+    }
+    if (stats) {
+      std::printf("STATS video=%lu swaps=%lu uploads=%lu present=%d\n", frames_,
+                  swaps_, overlay_->uploads, present_ ? 1 : 0);
+    }
+    return failed_ ? 4 : 0;
+  }
+
+ private:
+  void create_window() {
+    display_ = XOpenDisplay(nullptr);
+    require(display_);
+    const int screen = DefaultScreen(display_);
+    Window root = RootWindow(display_, screen);
+    width_ = DisplayWidth(display_, screen);
+    height_ = DisplayHeight(display_, screen);
+    // EGL also gives libmpv access to VA-API / DMA-BUF interop on Mesa.
+    egl_ = eglGetDisplay(reinterpret_cast<EGLNativeDisplayType>(display_));
+    require(egl_ != EGL_NO_DISPLAY && eglInitialize(egl_, nullptr, nullptr));
+    require(eglBindAPI(EGL_OPENGL_API));
+    const EGLint attributes[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8, EGL_NONE};
+    EGLConfig config = nullptr;
+    EGLint count = 0, visual_id = 0;
+    require(eglChooseConfig(egl_, attributes, &config, 1, &count) && count == 1);
+    require(eglGetConfigAttrib(egl_, config, EGL_NATIVE_VISUAL_ID, &visual_id));
+    XVisualInfo match{};
+    match.visualid = visual_id;
+    match.screen = screen;
+    int matches = 0;
+    auto* visual = XGetVisualInfo(display_, VisualIDMask | VisualScreenMask, &match, &matches);
+    require(visual && matches);
+    colormap_ = XCreateColormap(display_, root, visual->visual, AllocNone);
+    XSetWindowAttributes attrs{};
+    attrs.colormap = colormap_;
+    attrs.event_mask = StructureNotifyMask | KeyPressMask | ButtonPressMask | ExposureMask;
+    window_ = XCreateWindow(display_, root, 0, 0, width_, height_, 0, visual->depth,
+                            InputOutput, visual->visual, CWColormap | CWEventMask, &attrs);
+    XFree(visual);
+    surface_ = eglCreateWindowSurface(egl_, config, window_, nullptr);
+    gl_ = eglCreateContext(egl_, config, EGL_NO_CONTEXT, nullptr);
+    require(surface_ != EGL_NO_SURFACE && gl_ != EGL_NO_CONTEXT &&
+            eglMakeCurrent(egl_, surface_, surface_, gl_));
+    require(epoxy_is_desktop_gl() && epoxy_gl_version() >= 30);
+    XStoreName(display_, window_, "Simple Live - Native Fullscreen");
+    wm_delete_ = XInternAtom(display_, "WM_DELETE_WINDOW", False);
+    XSetWMProtocols(display_, window_, &wm_delete_, 1);
+    Atom fullscreen = XInternAtom(display_, "_NET_WM_STATE_FULLSCREEN", False);
+    XChangeProperty(display_, window_, XInternAtom(display_, "_NET_WM_STATE", False),
+                    XA_ATOM, 32, PropModeReplace,
+                    reinterpret_cast<unsigned char*>(&fullscreen), 1);
+    const char zero = 0;
+    Pixmap blank = XCreateBitmapFromData(display_, window_, &zero, 1, 1);
+    XColor black{};
+    Cursor cursor = XCreatePixmapCursor(display_, blank, blank, &black, &black, 0, 0);
+    XDefineCursor(display_, window_, cursor);
+    XFreeCursor(display_, cursor);
+    XFreePixmap(display_, blank);
+    int event = 0, error = 0;
+    present_ = XPresentQueryExtension(display_, &present_opcode_, &event, &error);
+    if (present_) XPresentSelectInput(display_, window_, PresentCompleteNotifyMask);
+    if (XRRQueryExtension(display_, &event, &error)) {
+      auto* screen_info = XRRGetScreenInfo(display_, root);
+      if (screen_info) {
+        const int rate = XRRConfigCurrentRate(screen_info);
+        if (rate >= 24 && rate <= 500) fallback_ms_ = 1000. / rate;
+        XRRFreeScreenConfigInfo(screen_info);
+      }
+    }
+  }
+
+  void option(const char* name, const char* value) {
+    require(mpv_set_option_string(mpv_, name, value) >= 0);
+  }
+  static void wake(void* ctx) {
+    const uint64_t one = 1;
+    const auto ignored = write(static_cast<Player*>(ctx)->wake_, &one, sizeof(one));
+    (void)ignored;
+  }
+  void flag(const char* name, bool value) {
+    int x = value;
+    require(mpv_set_property_async(mpv_, 0, name, MPV_FORMAT_FLAG, &x) >= 0);
+  }
+  void request_tick(uint64_t msc) {
+    if (!present_) return;
+    XPresentNotifyMSC(display_, window_, ++serial_, msc, 0, 0);
+    XFlush(display_);
+  }
+  void command(const std::string& line) {
+    const auto f = fields(line);
+    if (line == "QUIT") { quit_ = true; return; }
+    if (line == "TAKE") {
+      require(ready_ && !active_);
+      XMapRaised(display_, window_);
+      XFlush(display_);
+      request_tick(0);
+      flag("mute", false);
+      active_ = true;
+      dirty_ = true;
+    } else if (f[0] == "D" && active_) {
+      if (!paused_) overlay_->add(Message::parse(f));
+    } else {
+      require(false);
+    }
+  }
+  void key(KeySym k) {
+    switch (k) {
+      case XK_Escape: case XK_q: quit_ = true; break;
+      case XK_d: overlay_->visible = !overlay_->visible; dirty_ = true; break;
+      case XK_m: muted_ = !muted_; flag("mute", muted_); break;
+      case XK_space:
+        if (!paused_) pause_at_ = now_ms();
+        else frozen_ms_ += now_ms() - pause_at_;
+        paused_ = !paused_;
+        flag("pause", paused_);
+        dirty_ = true;
+        break;
+      case XK_Up: case XK_Down:
+        volume_ = std::clamp(volume_ + (k == XK_Up ? 5. : -5.), 0., 130.);
+        mpv_set_property_async(mpv_, 0, "volume", MPV_FORMAT_DOUBLE, &volume_);
+        break;
+    }
+  }
+  bool pump_x11() {
+    bool tick = false;
+    while (XPending(display_)) {
+      XEvent e;
+      XNextEvent(display_, &e);
+      if (e.type == ClientMessage && static_cast<Atom>(e.xclient.data.l[0]) == wm_delete_) quit_ = true;
+      if (e.type == KeyPress) key(XLookupKeysym(&e.xkey, 0));
+      if (e.type == ButtonPress && e.xbutton.button == Button3) quit_ = true;
+      if (e.type == Expose) dirty_ = true;
+      if (e.type == ConfigureNotify) {
+        width_ = std::max(1, e.xconfigure.width);
+        height_ = std::max(1, e.xconfigure.height);
+        dirty_ = true;
+      }
+      if (e.type == GenericEvent && e.xcookie.extension == present_opcode_ &&
+          e.xcookie.evtype == PresentCompleteNotify && XGetEventData(display_, &e.xcookie)) {
+        const auto* done = static_cast<XPresentCompleteNotifyEvent*>(e.xcookie.data);
+        if (done->kind == PresentCompleteKindNotifyMSC && done->serial_number == serial_) {
+          tick = true;
+          request_tick(done->msc + 1);
+        }
+        XFreeEventData(display_, &e.xcookie);
+      }
+    }
+    return tick;
+  }
+  void pump_mpv() {
+    for (;;) {
+      auto* e = mpv_wait_event(mpv_, 0);
+      if (e->event_id == MPV_EVENT_NONE) return;
+      if (e->event_id == MPV_EVENT_PLAYBACK_RESTART) started_ = true;
+      if (e->event_id == MPV_EVENT_END_FILE || e->event_id == MPV_EVENT_SHUTDOWN ||
+          (e->event_id == MPV_EVENT_COMMAND_REPLY && e->error < 0)) {
+        quit_ = failed_ = true;
+        return;
+      }
+      if (e->event_id != MPV_EVENT_PROPERTY_CHANGE || e->reply_userdata != 1) continue;
+      const auto* p = static_cast<const mpv_event_property*>(e->data);
+      if (!p || p->format != MPV_FORMAT_NODE || !p->data) continue;
+      const auto* node = static_cast<const mpv_node*>(p->data);
+      if (node->format != MPV_FORMAT_NODE_MAP) continue;
+      const auto* list = node->u.list;
+      int w = 0, h = 0, rotation = 0;
+      for (int i = 0; i < list->num; ++i) {
+        if (list->values[i].format != MPV_FORMAT_INT64) continue;
+        const auto v = list->values[i].u.int64;
+        if (!std::strcmp(list->keys[i], "dw")) w = static_cast<int>(v);
+        if (!std::strcmp(list->keys[i], "dh")) h = static_cast<int>(v);
+        if (!std::strcmp(list->keys[i], "rotate")) rotation = static_cast<int>(v);
+      }
+      if (rotation % 180) std::swap(w, h);
+      if (w > 0 && h > 0) {
+        if (w != video_w_ || h != video_h_) resize_video(w, h);
+        size_known_ = true;
+      }
+    }
+  }
+  void resize_video(int w, int h) {
+    require(w <= 16384 && h <= 16384 && int64_t(w) * h <= 67108864);
+    if (video_) glDeleteTextures(1, &video_);
+    if (!fbo_) glGenFramebuffers(1, &fbo_);
+    video_ = texture(w, h, nullptr);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, video_, 0);
+    require(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    video_w_ = w;
+    video_h_ = h;
+  }
+  void render_video() {
+    mpv_opengl_fbo fbo{static_cast<int>(fbo_), video_w_, video_h_, GL_RGBA8};
+    int flip = 1, block = 0;
+    mpv_render_param params[] = {{MPV_RENDER_PARAM_OPENGL_FBO, &fbo},
+                                 {MPV_RENDER_PARAM_FLIP_Y, &flip},
+                                 {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block},
+                                 {MPV_RENDER_PARAM_INVALID, nullptr}};
+    require(mpv_render_context_render(render_, params) == 0);
+    if (size_known_) {
+      ++frames_;
+      dirty_ = true;
+    }
+  }
+  void present(double time_ms) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glUseProgram(0);
+    glActiveTexture(GL_TEXTURE0);
+    glViewport(0, 0, width_, height_);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glOrtho(0, width_, height_, 0, -1, 1);
+    glMatrixMode(GL_MODELVIEW);
+    glLoadIdentity();
+    glEnable(GL_TEXTURE_2D);
+    glColor4f(1, 1, 1, 1);
+    const double scale = std::min(double(width_) / video_w_, double(height_) / video_h_);
+    const double w = video_w_ * scale, h = video_h_ * scale;
+    quad(video_, (width_ - w) / 2., (height_ - h) / 2., w, h, true);
+    overlay_->draw(width_, time_ms);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDisable(GL_TEXTURE_2D);
+    glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);
+    require(eglSwapBuffers(egl_, surface_));
+    ++swaps_;
+    dirty_ = false;
+  }
+
+  std::unique_ptr<Overlay> overlay_;
+  double volume_;
+  Display* display_ = nullptr;
+  Window window_ = 0;
+  Colormap colormap_ = 0;
+  EGLDisplay egl_ = EGL_NO_DISPLAY;
+  EGLSurface surface_ = EGL_NO_SURFACE;
+  EGLContext gl_ = EGL_NO_CONTEXT;
+  Atom wm_delete_ = 0;
+  int width_ = 0, height_ = 0, present_opcode_ = 0;
+  bool present_ = false, ready_ = false, started_ = false, active_ = false;
+  bool dirty_ = false, paused_ = false, muted_ = false, quit_ = false, failed_ = false;
+  uint32_t serial_ = 0;
+  double pause_at_ = 0, frozen_ms_ = 0, fallback_ms_ = 1000. / 60;
+  int wake_ = -1;
+  mpv_handle* mpv_ = nullptr;
+  mpv_render_context* render_ = nullptr;
+  bool size_known_ = false;
+  int video_w_ = 0, video_h_ = 0;
+  GLuint fbo_ = 0, video_ = 0;
+  unsigned long frames_ = 0, swaps_ = 0;
+};
+}  // namespace slnp
+
+int main(int argc, char** argv) {
+  std::signal(SIGPIPE, SIG_IGN);
+  std::setlocale(LC_NUMERIC, "C");
+  XInitThreads();
+  try {
+    slnp::Pipe pipe;
+    const auto req = pipe.handshake();
+    slnp::Player player(req.settings);
+    player.init(req);
+    return player.run(pipe, argc == 2 && !std::strcmp(argv[1], "--stats"));
+  } catch (...) {
+    // The error path must not print stream addresses, headers or messages.
+    std::fputs("Native playback could not start or the parent pipe was invalid.\n", stderr);
+    return 2;
+  }
+}
