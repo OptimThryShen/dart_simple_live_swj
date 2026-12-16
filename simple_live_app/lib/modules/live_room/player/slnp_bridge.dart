@@ -25,8 +25,53 @@ class LinuxNativePlayer {
   int _inFlight = 0;
   Future<void> _writes = Future<void>.value();
   Future<void>? _closing;
+  int _lastRenewal = 0;
 
   static String _encode(String text) => base64Encode(utf8.encode(text));
+
+  static bool _validStream(String url) {
+    final uri = Uri.tryParse(url);
+    return uri != null &&
+        uri.host.isNotEmpty &&
+        const {'http', 'https'}.contains(uri.scheme) &&
+        utf8.encode(url).length <= 32768 &&
+        !url.contains(RegExp(r'[\x00-\x1f\x7f]'));
+  }
+
+  // Resolve through the parent: the player has no account or signing state.
+  // Keep the reader responsive to new tickets, shutdown and room changes.
+  Future<void> _renew(
+    Process process,
+    String line,
+    Future<String?> Function(int attempt) resolve,
+  ) async {
+    final parts = line.split('\t');
+    if (_closed || parts.length != 3) return;
+    final id = int.tryParse(parts[1]);
+    final attempt = int.tryParse(parts[2]);
+    if (id == null ||
+        id <= _lastRenewal ||
+        attempt == null ||
+        attempt < 1 ||
+        attempt > 3)
+      return;
+    _lastRenewal = id;
+    var response = 'MISS\t$id\n';
+    try {
+      final url = await resolve(attempt).timeout(const Duration(seconds: 12));
+      if (url != null && _validStream(url)) {
+        response = 'RELOAD\t$id\t${_encode(url)}\n';
+      }
+    } catch (_) {
+      // A failed lookup is retryable. Never log URLs or request headers.
+    }
+    if (_closed || _lastRenewal != id || _child != process) return;
+    try {
+      await _write(process, response);
+    } catch (_) {
+      unawaited(close());
+    }
+  }
 
   // IOSink is bound while a flush is pending. Serialize control messages and
   // bounded comment bursts, including shutdown, through a single writer.
@@ -52,15 +97,9 @@ class LinuxNativePlayer {
     required int volume,
     required bool hardware,
     required bool visible,
+    Future<String?> Function(int attempt)? renewStream,
   }) async {
-    final uri = Uri.tryParse(url);
-    if (_closed ||
-        _child != null ||
-        uri == null ||
-        uri.host.isEmpty ||
-        !const {'http', 'https'}.contains(uri.scheme) ||
-        utf8.encode(url).length > 32768 ||
-        url.contains(RegExp(r'[\x00-\x1f\x7f]'))) {
+    if (_closed || _child != null || !_validStream(url)) {
       throw const FormatException('Unsupported native playback request');
     }
     final request = StringBuffer()
@@ -89,7 +128,8 @@ class LinuxNativePlayer {
       }
       request.writeln('H\t${entry.key}\t${_encode(entry.value)}');
     }
-    request.writeln('OPEN\t${_encode(url)}');
+    final live = renewStream == null ? '' : '\tLIVE';
+    request.writeln('OPEN\t${_encode(url)}$live');
     if (request.length > 131072 || headers.length > 64) {
       throw const FormatException('Native playback request too large');
     }
@@ -110,6 +150,9 @@ class LinuxNativePlayer {
         .listen(
           (line) {
             if (line == 'READY' && !ready.isCompleted) ready.complete(true);
+            if (renewStream != null && line.startsWith('RENEW\t')) {
+              unawaited(_renew(process, line, renewStream));
+            }
           },
           onError: (Object _) {
             if (!ready.isCompleted) ready.complete(false);

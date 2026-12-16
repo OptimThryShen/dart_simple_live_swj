@@ -44,39 +44,61 @@ def screen():
         xvfb.wait(timeout=5)
 
 
-@contextlib.contextmanager
-def fixture():
-    # The clip has a red top and blue bottom to detect inversion and black video.
+def make_clip(frames, color):
     clip = subprocess.check_output([
-        'gst-launch-1.0', '-q', 'videotestsrc', 'num-buffers=200',
-        'pattern=solid-color', 'foreground-color=0xffff0000', '!',
+        'gst-launch-1.0', '-q', 'videotestsrc', f'num-buffers={frames}',
+        'pattern=solid-color', f'foreground-color={color}', '!',
         'video/x-raw,format=I420,width=320,height=90,framerate=20/1', '!',
         'videobox', 'bottom=-90', 'fill=blue', '!', 'x264enc',
         'speed-preset=ultrafast', 'tune=zerolatency', 'key-int-max=20', '!',
         'h264parse', '!', 'flvmux', 'streamable=true', '!', 'fdsink', 'fd=1'],
         timeout=15)
     assert clip.startswith(b'FLV')
+    return clip
+
+
+@contextlib.contextmanager
+def fixture():
+    # A red/blue clip verifies orientation. A short green/blue clip simulates
+    # a live CDN sending EOF; the renewed URL has visibly different pixels.
+    normal = make_clip(200, '0xffff0000')
+    short = make_clip(36, '0xff00ff00')
+    stalled = make_clip(360, '0xffff0000')
+    clips = {'/sample.flv': normal, '/short.flv': short, '/stalled.flv': stalled}
+    release = threading.Event()
+    stalled_once = threading.Event()
 
     class Stream(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path != '/sample.flv' or self.headers.get('X-Check') != 'a,b':
+            if self.path not in clips or self.headers.get('X-Check') != 'a,b':
                 self.send_error(403)
                 return
             self.send_response(200)
             self.send_header('Content-Type', 'video/x-flv')
+            clip = clips[self.path]
             self.send_header('Content-Length', str(len(clip)))
             self.end_headers()
-            self.wfile.write(clip)
+            if self.path == '/stalled.flv':
+                # Supply enough for libavformat probing, then stop sending
+                # bytes without closing. Reconnects to this URL also stall.
+                if not stalled_once.is_set():
+                    stalled_once.set()
+                    self.wfile.write(clip[:35500])
+                    self.wfile.flush()
+                release.wait(35)
+            else:
+                self.wfile.write(clip)
 
         def log_message(self, *args):
             pass
 
-    with http.server.HTTPServer(('127.0.0.1', 0), Stream) as server:
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Stream) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             yield 'http://127.0.0.1:%d/sample.flv' % server.server_port
         finally:
+            release.set()
             server.shutdown()
             thread.join(3)
 
@@ -84,6 +106,85 @@ def fixture():
 def send(proc, line):
     proc.stdin.write((line + '\n').encode('ascii'))
     proc.stdin.flush()
+
+
+def check_recovery(exe, private_display, url, env):
+    d = display.Display(private_display)
+    root = d.screen().root
+    with subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env=env) as proc:
+        def expect(line, timeout=7):
+            assert select.select([proc.stdout], [], [], timeout)[0], ('timeout', line)
+            reply = proc.stdout.readline().decode('ascii').strip()
+            assert reply == line, (line, reply, proc.poll())
+
+        def mapped():
+            return [w for w in root.query_tree().children
+                    if w.get_attributes().map_state == X.IsViewable]
+
+        def wait_color(channel):
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                assert mapped() == [win], 'fullscreen window replaced or unmapped'
+                if win.get_image(480, 160, 1, 1, X.ZPixmap, 0xffffff).data[channel] > 180:
+                    return
+                time.sleep(.04)
+            raise AssertionError('new video never appeared')
+
+        def key(name):
+            code = d.keysym_to_keycode(XK.string_to_keysym(name))
+            xtest.fake_input(d, X.KeyPress, code)
+            xtest.fake_input(d, X.KeyRelease, code)
+            d.sync()
+
+        try:
+            send(proc, 'SLNP1\t26\t400\t4000\t600\t8\t800\t0\t0\t0\t0\t1')
+            send(proc, 'H\tX-Check\t' + encoded('a,b'))
+            send(proc, 'OPEN\t' + encoded(url.replace('sample.flv', 'short.flv')) + '\tLIVE')
+            expect('READY', 12)
+            send(proc, 'TAKE')
+            deadline = time.monotonic() + 3
+            while not mapped() and time.monotonic() < deadline:
+                time.sleep(.04)
+            win, = mapped()
+            win.set_input_focus(X.RevertToParent, X.CurrentTime)
+            d.sync()
+            wait_color(1)
+            expect('RENEW\t1\t1')
+            time.sleep(.2)
+            wait_color(1)
+            send(proc, 'MISS\t1')
+            expect('RENEW\t2\t2')
+            send(proc, 'RELOAD\t1\t' + encoded(url))  # stale reply
+            send(proc, 'RELOAD\t2\t' + encoded(url))
+            wait_color(2)
+            key('r')
+            expect('RENEW\t3\t1')
+            send(proc, 'MISS\t3')
+            expect('RENEW\t4\t2')
+            send(proc, 'MISS\t4')
+            expect('RENEW\t5\t3')
+            send(proc, 'MISS\t5')
+            time.sleep(.35)
+            assert mapped() == [win] and proc.poll() is None
+            key('r')
+            expect('RENEW\t6\t1')
+            send(proc, 'RELOAD\t6\t' + encoded(url.replace('sample.flv', 'short.flv')))
+            wait_color(1)
+            key('r')
+            expect('RENEW\t7\t1')
+            send(proc, 'RELOAD\t7\t' + encoded(url.replace('sample.flv', 'stalled.flv')))
+            wait_color(2)
+            expect('RENEW\t8\t2', timeout=26)
+            send(proc, 'RELOAD\t8\t' + encoded(url.replace('sample.flv', 'short.flv')))
+            wait_color(1)
+            key('Escape')
+            assert proc.wait(timeout=5) == 0
+            print('PASS: EOF, dead connection, same window, stale replies, retry cap, R and Esc')
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            d.close()
 
 
 def exercise(exe, private_display, url):
@@ -97,7 +198,8 @@ def exercise(exe, private_display, url):
         # Optional Dart integration: real child, three bursts of 30 chat lines,
         # and a graceful, non-SIGKILL exit through the production pipe writer.
         subprocess.run(['dart', sys.argv[2], exe], input=(url + '\n').encode(),
-                       env=env, check=True, timeout=18)
+                       env=env, check=True, timeout=28)
+    check_recovery(exe, private_display, url, env)
     d = display.Display(private_display)
     root = d.screen().root
     with subprocess.Popen([exe, '--stats'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,

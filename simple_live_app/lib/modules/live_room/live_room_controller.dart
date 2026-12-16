@@ -92,6 +92,7 @@ class LiveRoomController extends PlayerController
   bool isPlaybackLoadGenerationCurrent(int generation) {
     return !_roomDisposed &&
         !_roomSwitching &&
+        !_nativeOwnsPlayback &&
         super.isPlaybackLoadGenerationCurrent(generation);
   }
 
@@ -2042,6 +2043,13 @@ class LiveRoomController extends PlayerController
     await setPlayer();
   }
 
+  @override
+  Future<void> closePlayerResources() async {
+    // Also called directly on desktop shutdown, before GetX disposes the room.
+    if (_nativePlayer != null) await _cancelNativePlayback();
+    await super.closePlayerResources();
+  }
+
   Future<void> _cancelNativePlayback() async {
     final session = _nativePlayer;
     _nativePlayer = null;
@@ -2067,13 +2075,45 @@ class LiveRoomController extends PlayerController
         _isCurrentLoad(load) && _playbackMediaGeneration == media &&
         !isPlayerClosing && !_autoExitCompleting;
     final settings = AppSettingsController.instance;
-    var url = playUrls[currentLineIndex];
-    if (settings.playerForceHttps.value) {
-      url = url.replaceAll('http://', 'https://');
+    final selectedQuality = currentQuality;
+    final selectedLine = currentLineIndex;
+    final room = detail.value;
+    final currentSite = site;
+    final known = playUrls.toList(growable: false);
+    String playbackUrl(String value) => settings.playerForceHttps.value
+        ? value.replaceFirst(RegExp('^http://'), 'https://')
+        : value;
+
+    Future<String?> renewDouyu(int attempt) async {
+      // Do not call setPlayer()/initPlaylist(): those tear down fullscreen.
+      // Never let a delayed response update a new room or change quality.
+      bool valid() => current() && _nativeOwnsPlayback && liveStatus.value &&
+          !_roomSwitching && selectedQuality == currentQuality &&
+          selectedLine == currentLineIndex;
+      if (!valid() || room == null || selectedQuality < 0 ||
+          selectedQuality >= qualites.length) return null;
+      final quality = qualites[selectedQuality];
+      try {
+        final fresh = await currentSite.liveSite
+            .getPlayUrls(detail: room, quality: quality)
+            .timeout(const Duration(seconds: 10));
+        if (!valid()) return null;
+        if (fresh.urls.isNotEmpty) {
+          final index = (selectedLine + attempt - 1) % fresh.urls.length;
+          return playbackUrl(fresh.urls[index]);
+        }
+      } catch (_) {
+        // A lookup can fail even though a backup CDN still has a valid URL.
+      }
+      if (!valid() || known.length < 2) return null;
+      final offset = 1 + ((attempt - 1) % (known.length - 1));
+      return playbackUrl(known[(selectedLine + offset) % known.length]);
     }
+
     try {
       await session.prepare(
-        url: url,
+        url: playbackUrl(known[selectedLine]),
+        renewStream: currentSite.id == Constant.kDouyu ? renewDouyu : null,
         headers: playHeaders ?? const <String, String>{},
         fontPixels: (settings.danmuSize.value * scale).round(),
         fontWeight: settings.danmuFontWeight.value * 100,

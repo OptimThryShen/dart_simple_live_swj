@@ -7,7 +7,9 @@ Future<void> start(
   LinuxNativePlayer session,
   String url, {
   String header = 'a,b',
+  Future<String?> Function(int attempt)? renew,
 }) => session.prepare(
+  renewStream: renew,
   url: url,
   headers: {'X-Check': header},
   fontPixels: 26,
@@ -53,4 +55,29 @@ Future<void> main(List<String> args) async {
   final code = await done;
   if (code != 0) throw Exception('child exit $code');
   print('PASS Dart handoff, comment bursts and orderly shutdown');
+
+  final recovering = LinuxNativePlayer(executable: args[0]);
+  final attempts = <int>[];
+  final refreshed = Completer<void>();
+  await start(
+    recovering,
+    url.replaceFirst('sample.flv', 'short.flv'),
+    renew: (attempt) async {
+      attempts.add(attempt);
+      if (attempt == 1) throw const SocketException('simulated lookup failure');
+      if (!refreshed.isCompleted) refreshed.complete();
+      return url;
+    },
+  );
+  final exit = recovering.takeAndWait();
+  try {
+    await refreshed.future.timeout(const Duration(seconds: 9));
+    await Future<void>.delayed(const Duration(milliseconds: 800));
+    if (attempts.join(',') != '1,2')
+      throw Exception('unexpected retry sequence');
+  } finally {
+    await recovering.close();
+  }
+  if (await exit != 0) throw Exception('renewal terminated the native window');
+  print('PASS Dart transient failure, fresh URL and exit after handoff');
 }

@@ -2,7 +2,7 @@
 // Optional Linux/X11 fullscreen companion. Build without Flutter:
 // c++ -O2 -std=c++17 -pthread slnp_main.cc -o simple_live_native $(pkg-config --cflags --libs mpv epoxy x11 xpresent xrandr pangocairo)
 // Escape/Q/right click: return to Simple Live. Space: pause. D: comments.
-// M: mute. Up/Down: session volume. I: timing counters. No display-mode changes.
+// M: mute. Up/Down: volume. I: statistics. R: retry a live source in-place.
 #include "slnp_overlay.h"
 
 #include <epoxy/egl.h>
@@ -127,6 +127,21 @@ class Player {
     option("vo", "libmpv");
     option("hwdec", request.settings.hardware ? "auto-safe" : "no");
     option("video-sync", "audio");
+    recoverable_ = request.live_recovery;
+    if (recoverable_) {
+      // Keep the media core and GL surface alive when a live CDN closes.
+      // A small reserve absorbs jitter; a dead connection must not hang
+      // forever on the old URL. Only the parent can resolve a fresh one.
+      option("idle", "yes");
+      option("cache", "yes");
+      option("cache-pause", "yes");
+      option("cache-pause-wait", "1.2");
+      option("demuxer-readahead-secs", "3");
+      option("demuxer-max-bytes", "32MiB");
+      option("demuxer-max-back-bytes", "8MiB");
+      option("network-timeout", "8");
+      option("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2");
+    }
     // Mesa's CPU-only llvmpipe backend can leave the multipass video FBO
     // black under Xvfb. Keep normal libmpv rendering on real GPUs.
     const auto* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
@@ -191,6 +206,7 @@ class Player {
       }
       const double now = now_ms();
       if (!active_ && now - startup > 14000) return 3;
+      if (active_ && recoverable_) service_recovery(now);
       const bool from_present = pump_x11();
       bool tick = from_present;
       if (tick) last_present = now;
@@ -203,7 +219,7 @@ class Player {
       if (tick && active_ && !quit_) {
         const double t = (paused_ ? pause_at_ : now) - frozen_ms_;
         const bool moving = !paused_ && overlay_->advance(width_, height_, t);
-        if (show_stats_) update_stats(now, from_present);
+        if (show_stats_ && phase_ == Phase::Playing) update_stats(now, from_present);
         const bool status_changed = overlay_->update_status();
         if (moving || dirty_ || status_changed) present(t);
       }
@@ -302,6 +318,71 @@ class Player {
     XPresentNotifyMSC(display_, window_, ++serial_, msc, 0, 0);
     XFlush(display_);
   }
+  enum class Phase { Playing, Backoff, Resolving, Loading, Stopped };
+  static constexpr int kMaxRetries = 3;
+
+  void retry_later(double now) {
+    if (attempt_ >= kMaxRetries) {
+      phase_ = Phase::Stopped;
+      overlay_->status("直播暂时中断 · R 重试 · Esc 返回");
+      return;
+    }
+    phase_ = Phase::Backoff;
+    deadline_ = now + (attempt_ == 0 ? 0 : attempt_ * 1200);
+    overlay_->status("直播线路中断，正在重连 " + std::to_string(attempt_ + 1) +
+                     "/" + std::to_string(kMaxRetries) + " · Esc 返回");
+  }
+
+  void interrupt_stream(double now) {
+    const char* args[] = {"stop", nullptr};
+    mpv_command_async(mpv_, 2, args);
+    retry_later(now);
+  }
+
+  void service_recovery(double now) {
+    if (paused_) return;
+    switch (phase_) {
+      case Phase::Playing:
+        if (now - last_frame_ms_ >= 7000) interrupt_stream(now);
+        else if (now - playing_since_ >= 20000) attempt_ = 0;
+        break;
+      case Phase::Backoff:
+        if (now >= deadline_) {
+          phase_ = Phase::Resolving;
+          deadline_ = now + 15000;
+          std::printf("RENEW\t%d\t%d\n", ++request_id_, ++attempt_);
+          std::fflush(stdout);
+        }
+        break;
+      case Phase::Resolving:
+        if (now >= deadline_) retry_later(now);
+        break;
+      case Phase::Loading:
+        if (now >= deadline_) interrupt_stream(now);
+        break;
+      case Phase::Stopped:
+        break;  // keep the last frame and the window until R or Esc
+    }
+  }
+
+  void reply(const std::vector<std::string_view>& f) {
+    require(recoverable_ && active_ && f.size() >= 2);
+    const int id = number(f[1], 1, 2147483647);
+    // Late replies, including successful ones, cannot resurrect a stale load.
+    if (phase_ != Phase::Resolving || id != request_id_) return;
+    if (f[0] == "MISS") {
+      retry_later(now_ms());
+      return;
+    }
+    require(f.size() == 3);
+    const auto url = stream_url(f[2]);
+    phase_ = Phase::Loading;
+    loaded_ = false;
+    deadline_ = now_ms() + 12000;
+    const char* args[] = {"loadfile", url.c_str(), "replace", nullptr};
+    if (mpv_command_async(mpv_, 1, args) < 0) retry_later(now_ms());
+  }
+
   void command(const std::string& line) {
     const auto f = fields(line);
     if (line == "QUIT") { quit_ = true; return; }
@@ -312,9 +393,15 @@ class Player {
       request_tick(0);
       flag("mute", false);
       active_ = true;
+      last_frame_ms_ = playing_since_ = now_ms();
       dirty_ = true;
+    } else if (f[0] == "RELOAD" || f[0] == "MISS") {
+      reply(f);
     } else if (f[0] == "D" && active_) {
-      if (!paused_) overlay_->add(Message::parse(f));
+      // A malformed chat event must never terminate a working video session.
+      if (!paused_) {
+        try { overlay_->add(Message::parse(f)); } catch (const std::runtime_error&) {}
+      }
     } else {
       require(false);
     }
@@ -324,15 +411,32 @@ class Player {
       case XK_Escape: case XK_q: quit_ = true; break;
       case XK_d: overlay_->visible = !overlay_->visible; dirty_ = true; break;
       case XK_m: muted_ = !muted_; flag("mute", muted_); break;
+      case XK_r:
+        if (recoverable_ && active_ && !paused_ &&
+            (phase_ == Phase::Playing || phase_ == Phase::Stopped)) {
+          attempt_ = 0;
+          interrupt_stream(now_ms());
+        }
+        break;
       case XK_i:
         show_stats_ = !show_stats_;
+        if (phase_ != Phase::Playing) break;
         last_stats_ms_ = 0;
         overlay_->status(show_stats_ ? "Sampling..." : "");
         dirty_ = true;
         break;
       case XK_space:
         if (!paused_) pause_at_ = now_ms();
-        else frozen_ms_ += now_ms() - pause_at_;
+        else {
+          const double elapsed = now_ms() - pause_at_;
+          frozen_ms_ += elapsed;
+          if (phase_ == Phase::Playing) {
+            last_frame_ms_ = now_ms();
+            playing_since_ += elapsed;
+          } else if (phase_ != Phase::Backoff) {
+            deadline_ += elapsed;
+          }
+        }
         paused_ = !paused_;
         flag("pause", paused_);
         dirty_ = true;
@@ -374,8 +478,23 @@ class Player {
       auto* e = mpv_wait_event(mpv_, 0);
       if (e->event_id == MPV_EVENT_NONE) return;
       if (e->event_id == MPV_EVENT_PLAYBACK_RESTART) started_ = true;
-      if (e->event_id == MPV_EVENT_END_FILE || e->event_id == MPV_EVENT_SHUTDOWN ||
-          (e->event_id == MPV_EVENT_COMMAND_REPLY && e->error < 0)) {
+      if (e->event_id == MPV_EVENT_FILE_LOADED) loaded_ = true;
+      if (e->event_id == MPV_EVENT_SHUTDOWN) {
+        quit_ = failed_ = true;
+        return;
+      }
+      if (e->event_id == MPV_EVENT_END_FILE ||
+          (e->event_id == MPV_EVENT_COMMAND_REPLY && e->reply_userdata == 1 && e->error < 0)) {
+        if (e->event_id == MPV_EVENT_END_FILE && e->data) {
+          const auto reason = static_cast<mpv_event_end_file*>(e->data)->reason;
+          if (reason == MPV_END_FILE_REASON_REDIRECT) continue;
+          // Our own stop/loadfile transition is not another network failure.
+          if (reason == MPV_END_FILE_REASON_STOP && active_ && recoverable_) continue;
+        }
+        if (active_ && recoverable_) {
+          if (phase_ == Phase::Playing || phase_ == Phase::Loading) retry_later(now_ms());
+          continue;
+        }
         quit_ = failed_ = true;
         return;
       }
@@ -419,6 +538,26 @@ class Player {
     video_h_ = h;
   }
   void render_video() {
+    const bool watching = active_ && recoverable_;
+    bool fresh_frame = true;
+    if (watching) {
+      mpv_render_frame_info info{};
+      if (mpv_render_context_get_info(render_, {MPV_RENDER_PARAM_NEXT_FRAME_INFO, &info}) >= 0) {
+        fresh_frame = (info.flags & MPV_RENDER_FRAME_INFO_PRESENT) &&
+                      !(info.flags & (MPV_RENDER_FRAME_INFO_REDRAW | MPV_RENDER_FRAME_INFO_REPEAT));
+      }
+      if (phase_ != Phase::Playing &&
+          !(phase_ == Phase::Loading && loaded_ && fresh_frame)) {
+        // Acknowledge mpv's requests without replacing the last good picture
+        // with an idle/blank frame while the parent resolves a new URL.
+        int skip = 1, block = 0;
+        mpv_render_param skipped[] = {{MPV_RENDER_PARAM_SKIP_RENDERING, &skip},
+            {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block},
+            {MPV_RENDER_PARAM_INVALID, nullptr}};
+        mpv_render_context_render(render_, skipped);
+        return;
+      }
+    }
     mpv_opengl_fbo fbo{static_cast<int>(fbo_), video_w_, video_h_, GL_RGBA8};
     int flip = 1, block = 0;
     mpv_render_param params[] = {{MPV_RENDER_PARAM_OPENGL_FBO, &fbo},
@@ -429,6 +568,15 @@ class Player {
     if (size_known_) {
       ++frames_;
       dirty_ = true;
+      if (watching && fresh_frame) {
+        last_frame_ms_ = now_ms();
+        if (phase_ == Phase::Loading) {
+          phase_ = Phase::Playing;
+          playing_since_ = last_frame_ms_;
+          last_stats_ms_ = 0;
+          overlay_->status("");
+        }
+      }
     }
   }
   // Local diagnostics, not a claim about panel scanout or encoded source FPS.
@@ -503,7 +651,10 @@ class Player {
   int wake_ = -1;
   mpv_handle* mpv_ = nullptr;
   mpv_render_context* render_ = nullptr;
-  bool size_known_ = false;
+  bool size_known_ = false, loaded_ = false, recoverable_ = false;
+  Phase phase_ = Phase::Playing;
+  int request_id_ = 0, attempt_ = 0;
+  double last_frame_ms_ = 0, playing_since_ = 0, deadline_ = 0;
   int video_w_ = 0, video_h_ = 0;
   GLuint fbo_ = 0, video_ = 0;
   unsigned long frames_ = 0, swaps_ = 0;

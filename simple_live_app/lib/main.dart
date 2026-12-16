@@ -220,7 +220,9 @@ Future<void> setupDesktopWindowLifecycle() async {
     return;
   }
   windowManager.addListener(_desktopWindowLifecycle);
-  if (Platform.isWindows) {
+  if (Platform.isWindows || Platform.isLinux) {
+    // On Linux a default WM_DELETE_WINDOW would dispose FlView before the
+    // async player cleanup can finish, sometimes with no current GL context.
     await windowManager.setPreventClose(true);
   }
   await WidgetsBinding.instance.endOfFrame;
@@ -425,6 +427,21 @@ class _DesktopWindowLifecycle with WindowListener {
     );
 
     windowManager.removeListener(this);
+    if (Platform.isLinux) {
+      await _closeStep(
+        "保存本地数据",
+        Hive.close,
+        timeout: const Duration(seconds: 2),
+      );
+      // The Flutter Linux embedder removes the GTK application's window
+      // references and quits its loop. Don't post a second gtk_window_close.
+      await _closeStep(
+        "退出 Linux 应用",
+        SystemNavigator.pop,
+        timeout: const Duration(seconds: 2),
+      );
+      return;
+    }
     if (Platform.isWindows) {
       await _closeStep(
         "取消关闭拦截",

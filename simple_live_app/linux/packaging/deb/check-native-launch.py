@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import time
 
-from Xlib import X, display
+from Xlib import X, display, protocol
 
 
 def check():
@@ -48,7 +48,21 @@ def check():
                 other = subprocess.run([command], env=env, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
                 assert other.returncode == 73 and app.poll() is None
-                print('PASS: installed desktop command, isolated profile and duplicate-launch guard')
+                # Exercise the same close request as the window manager. A
+                # forced SIGTERM alone masks GL disposal crashes on shutdown.
+                time.sleep(1)
+                windows = [w for w in root.query_tree().children
+                           if w.get_attributes().map_state == X.IsViewable and
+                           w.get_geometry().width >= 200 and w.get_geometry().height >= 150]
+                win = max(windows, key=lambda w: w.get_geometry().width)
+                close = protocol.event.ClientMessage(
+                    window=win, client_type=conn.intern_atom('WM_PROTOCOLS'),
+                    data=(32, [conn.intern_atom('WM_DELETE_WINDOW'), X.CurrentTime, 0, 0, 0]))
+                win.send_event(close, event_mask=X.NoEventMask)
+                conn.flush()
+                rc = app.wait(timeout=15)
+                assert rc == 0, ('unclean application shutdown', rc)
+                print('PASS: installed desktop command, isolated profile, duplicate guard, clean WM close')
             finally:
                 conn.close()
                 if app.poll() is None:

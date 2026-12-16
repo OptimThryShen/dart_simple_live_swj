@@ -23,7 +23,12 @@ int main() {
   require(!req.consume("H\tX-Check\tYSxi"));
   require(req.headers.at(0) == "X-Check: a,b");
   require(req.consume("OPEN\taHR0cHM6Ly9leGFtcGxlLm9yZw=="));
-  require(req.url == "https://example.org");
+  require(req.url == "https://example.org" && !req.live_recovery);
+  Request live;
+  require(!live.consume(settings));
+  require(live.consume("OPEN\taHR0cHM6Ly9leGFtcGxlLm9yZw==\tLIVE") && live.live_recovery);
+  rejects([&] { Request r; r.consume(settings); r.consume("OPEN\taHR0cHM6Ly9leGFtcGxlLm9yZw==\tBAD"); });
+  rejects([] { stream_url("ZmlsZTovLy8="); });
   rejects([&] { req.consume(settings); });
   rejects([&] { Request r; r.consume(settings); r.consume("OPEN\tZmlsZTovLy8="); });
   rejects([&] { Request r; r.consume(settings); r.consume("H\tName\teA0KeQ=="); });

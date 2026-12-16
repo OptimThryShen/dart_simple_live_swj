@@ -85,14 +85,22 @@ struct Settings {
   }
 };
 
+inline std::string stream_url(std::string_view value) {
+  auto url = text(value, 32768);
+  require(printable(url) && (url.rfind("https://", 0) == 0 ||
+                             url.rfind("http://", 0) == 0));
+  return url;
+}
+
 struct Request {
   Settings settings;
+  bool live_recovery = false;
   std::vector<std::string> headers;
   std::string url;
   size_t received = 0;
 
-  // A single load per process. This also prevents stale room traffic from
-  // replacing the stream of a later session.
+  // One initial load. Only an opted-in live session can request a renewed
+  // URL later, using a numbered request/reply on the existing parent pipe.
   bool consume(const std::string& line) {
     require(!line.empty() && line.size() <= kMaxLine && url.empty());
     const bool first = received == 0;
@@ -111,10 +119,10 @@ struct Request {
       require(printable(value));
       headers.push_back(std::string(f[1]) + ": " + value);
     } else {
-      require(f[0] == "OPEN" && f.size() == 2);
-      url = text(f[1], 32768);
-      require(printable(url) && (url.rfind("https://", 0) == 0 ||
-                                url.rfind("http://", 0) == 0));
+      require(f[0] == "OPEN" && (f.size() == 2 ||
+              (f.size() == 3 && f[2] == "LIVE")));
+      live_recovery = f.size() == 3;
+      url = stream_url(f[1]);
     }
     return !url.empty();
   }
