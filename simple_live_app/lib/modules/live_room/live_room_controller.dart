@@ -2084,10 +2084,11 @@ class LiveRoomController extends PlayerController
         ? value.replaceFirst(RegExp('^http://'), 'https://')
         : value;
 
-    Future<String?> renewDouyu(int attempt) async {
+    Future<String?> douyuUrl(int attempt, {bool handoff = false}) async {
       // Do not call setPlayer()/initPlaylist(): those tear down fullscreen.
       // Never let a delayed response update a new room or change quality.
-      bool valid() => current() && _nativeOwnsPlayback && liveStatus.value &&
+      bool valid() => current() && liveStatus.value &&
+          (handoff ? player.state.playing : _nativeOwnsPlayback) &&
           !_roomSwitching && selectedQuality == currentQuality &&
           selectedLine == currentLineIndex;
       if (!valid() || room == null || selectedQuality < 0 ||
@@ -2096,11 +2097,19 @@ class LiveRoomController extends PlayerController
       try {
         final fresh = await currentSite.liveSite
             .getPlayUrls(detail: room, quality: quality)
-            .timeout(const Duration(seconds: 10));
+            .timeout(Duration(seconds: handoff ? 5 : 10));
         if (!valid()) return null;
         if (fresh.urls.isNotEmpty) {
           final index = (selectedLine + attempt - 1) % fresh.urls.length;
-          return playbackUrl(fresh.urls[index]);
+          final next = playbackUrl(fresh.urls[index]);
+          // The first window is still playing until READY. Avoid starting a
+          // second connection with its identical short-lived URL if possible.
+          if (handoff && next == playbackUrl(known[selectedLine])) {
+            for (final candidate in fresh.urls) {
+              if (playbackUrl(candidate) != next) return playbackUrl(candidate);
+            }
+          }
+          return next;
         }
       } catch (_) {
         // A lookup can fail even though a backup CDN still has a valid URL.
@@ -2111,9 +2120,15 @@ class LiveRoomController extends PlayerController
     }
 
     try {
+      final douyu = currentSite.id == Constant.kDouyu;
+      final first = douyu ? await douyuUrl(1, handoff: true) : null;
+      if (!current() || !liveStatus.value || !player.state.playing ||
+          currentQuality != selectedQuality || currentLineIndex != selectedLine) {
+        return;
+      }
       await session.prepare(
-        url: playbackUrl(known[selectedLine]),
-        renewStream: currentSite.id == Constant.kDouyu ? renewDouyu : null,
+        url: first ?? playbackUrl(known[selectedLine]),
+        renewStream: douyu ? (attempt) => douyuUrl(attempt) : null,
         headers: playHeaders ?? const <String, String>{},
         fontPixels: (settings.danmuSize.value * scale).round(),
         fontWeight: settings.danmuFontWeight.value * 100,

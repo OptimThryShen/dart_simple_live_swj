@@ -343,7 +343,9 @@ class Player {
     if (paused_) return;
     switch (phase_) {
       case Phase::Playing:
-        if (now - last_frame_ms_ >= 7000) interrupt_stream(now);
+        // A dead live connection can stay open without emitting END_FILE.
+        // The timestamp is the last new picture, not a redraw or a HUD tick.
+        if (now - last_frame_ms_ >= 3200) interrupt_stream(now);
         else if (now - playing_since_ >= 20000) attempt_ = 0;
         break;
       case Phase::Backoff:
@@ -491,7 +493,9 @@ class Player {
           // Our own stop/loadfile transition is not another network failure.
           if (reason == MPV_END_FILE_REASON_STOP && active_ && recoverable_) continue;
         }
-        if (active_ && recoverable_) {
+        if (ready_ && recoverable_) {
+          // If EOF arrives between READY and TAKE, defer recovery until
+          // TAKE instead of killing the handoff after Flutter has stopped.
           if (phase_ == Phase::Playing || phase_ == Phase::Loading) retry_later(now_ms());
           continue;
         }
