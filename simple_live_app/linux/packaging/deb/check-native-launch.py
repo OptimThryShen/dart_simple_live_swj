@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Smoke-test the installed menu command on an ephemeral GitHub runner only."""
+import configparser
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import time
+
+from Xlib import X, display
+
+
+def check():
+    # The workflow supplies a disposable Xvfb display and no user profile.
+    if os.environ.get('GITHUB_ACTIONS') != 'true' or not os.environ.get('DISPLAY'):
+        raise SystemExit('This check requires the isolated CI display')
+    entry = Path('/usr/share/applications/simple-live-native.desktop')
+    config = configparser.ConfigParser(interpolation=None)
+    config.read(entry, encoding='utf-8')
+    command = config['Desktop Entry']['Exec']
+    assert command == '/usr/bin/simple-live-native'
+    with tempfile.TemporaryDirectory() as folder:
+        env = dict(os.environ, HOME=folder, GDK_BACKEND='x11', LIBGL_ALWAYS_SOFTWARE='1',
+                   MESA_SHADER_CACHE_DISABLE='true', XDG_RUNTIME_DIR=folder)
+        for key in ('DATA', 'STATE', 'CONFIG', 'CACHE'):
+            env[f'XDG_{key}_HOME'] = str(Path(folder) / key.lower())
+        for key in ('LD_LIBRARY_PATH', 'LD_PRELOAD', 'WAYLAND_DISPLAY'):
+            env.pop(key, None)
+        conn = display.Display()
+        root = conn.screen().root
+        with subprocess.Popen([command], env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, start_new_session=True) as app:
+            try:
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    if app.poll() is not None:
+                        raise RuntimeError(f'Launcher exited early: {app.returncode}')
+                    visible = [w for w in root.query_tree().children
+                               if w.get_attributes().map_state == X.IsViewable and
+                               w.get_geometry().width >= 200 and w.get_geometry().height >= 150]
+                    if visible and list(Path(folder, 'data').rglob('localstorage.hive')):
+                        break
+                    time.sleep(.25)
+                else:
+                    raise RuntimeError('No mapped app window or isolated Hive database')
+                other = subprocess.run([command], env=env, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+                assert other.returncode == 73 and app.poll() is None
+                print('PASS: installed desktop command, isolated profile and duplicate-launch guard')
+            finally:
+                conn.close()
+                if app.poll() is None:
+                    os.killpg(app.pid, signal.SIGTERM)
+                    try:
+                        app.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(app.pid, signal.SIGKILL)
+                        app.wait(timeout=3)
+
+
+if __name__ == '__main__':
+    check()
