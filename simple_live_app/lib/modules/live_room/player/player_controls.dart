@@ -855,7 +855,7 @@ Widget _buildNormalBottomBar(
               ),
             if (controller.nativeFullscreenAvailable && !isPortrait)
               IconButton(
-                tooltip: '原生全屏（实验） · Esc 返回 · D 弹幕 · 空格 暂停',
+                tooltip: '原生全屏（实验） · Esc 返回 · D 弹幕 · 空格暂停 · I 统计',
                 onPressed: () => controller.openNativeFullscreen(pixelRatio),
                 icon: const Icon(Icons.speed, color: Colors.white),
               ),

@@ -42,7 +42,7 @@ jobs:
       - name: Check real video pixels and danmaku on an isolated X display
         working-directory: simple_live_app
         run: |
-          /usr/bin/python3 -B linux/runner/slnp_smoke.py build/linux/x64/release/bundle/simple_live_native
+          /usr/bin/python3 -B linux/runner/slnp_smoke.py build/linux/x64/release/bundle/simple_live_native test/slnp_bridge_check.dart
           tar -C build/linux/x64/release -czf "$RUNNER_TEMP/simple-live-native-linux-x64.tar.gz" bundle
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

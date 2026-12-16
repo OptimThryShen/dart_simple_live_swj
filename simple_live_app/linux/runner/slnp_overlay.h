@@ -153,7 +153,32 @@ class Overlay {
  public:
   explicit Overlay(const Settings& s) : visible(s.visible), cfg_(s), raster_(s) {}
   ~Overlay() {
+    if (status_id_) glDeleteTextures(1, &status_id_);
     for (auto& item : items_) glDeleteTextures(1, &item.id);
+  }
+  void status(const std::string& message) {
+    if (message.empty()) {
+      if (status_id_) glDeleteTextures(1, &status_id_);
+      status_id_ = 0;
+      status_raster_.reset();
+      return;
+    }
+    if (!status_raster_) {
+      Settings hud = cfg_;
+      hud.font_px = std::clamp(cfg_.font_px, 16, 32);
+      hud.weight = 600;
+      status_raster_ = std::make_unique<Rasterizer>(hud);
+    }
+    status_raster_->push({0xffffff, message});
+  }
+  bool update_status() {
+    Bitmap b;
+    if (!status_raster_ || !status_raster_->pop(b)) return false;
+    if (status_id_) glDeleteTextures(1, &status_id_);
+    status_id_ = texture(b.w, b.h, b.pixels.data());
+    status_w_ = b.w;
+    status_h_ = b.h;
+    return true;
   }
   void add(Message msg) {
     if (visible && cfg_.rows > 0 && cfg_.alpha > 0) raster_.push(std::move(msg));
@@ -192,19 +217,25 @@ class Overlay {
     return had_items || !items_.empty();
   }
 
-  void draw(int width, double time_ms) const {
-    if (!visible) return;
+  void draw(int width, int height, double time_ms) const {
+    if (!visible && !status_id_) return;
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     const float a = cfg_.alpha / 1000.f;
     glColor4f(a, a, a, a);  // premultiplied Cairo ARGB, including outline
     for (const auto& item : items_) {
+      if (!visible) break;
       const double x = position(width, item.w, time_ms - item.start, cfg_.duration_ms);
       const double y = cfg_.top + item.row * pitch_ + std::max(0., (pitch_ - item.h) * .5);
       quad(item.id, x, y, item.w, item.h, false);
     }
-    glDisable(GL_BLEND);
     glColor4f(1, 1, 1, 1);
+    if (status_id_) {
+      const double scale = std::min(1., std::max(1, width - 32) / double(status_w_));
+      quad(status_id_, 16, height - 16 - status_h_ * scale,
+           status_w_ * scale, status_h_ * scale, false);
+    }
+    glDisable(GL_BLEND);
   }
 
  private:
@@ -224,6 +255,9 @@ class Overlay {
   }
   const Settings cfg_;
   Rasterizer raster_;
+  std::unique_ptr<Rasterizer> status_raster_;
+  GLuint status_id_ = 0;
+  int status_w_ = 0, status_h_ = 0;
   std::deque<Item> items_;
   Bitmap next_;
   double pitch_ = 0;

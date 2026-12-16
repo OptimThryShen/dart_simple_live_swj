@@ -93,6 +93,11 @@ def exercise(exe, private_display, url):
     env.pop('WAYLAND_DISPLAY', None)
     for k in ('http_proxy', 'HTTP_PROXY', 'https_proxy', 'HTTPS_PROXY', 'ALL_PROXY', 'all_proxy'):
         env.pop(k, None)
+    if len(sys.argv) == 3:
+        # Optional Dart integration: real child, three bursts of 30 chat lines,
+        # and a graceful, non-SIGKILL exit through the production pipe writer.
+        subprocess.run(['dart', sys.argv[2], exe], input=(url + '\n').encode(),
+                       env=env, check=True, timeout=18)
     d = display.Display(private_display)
     root = d.screen().root
     with subprocess.Popen([exe, '--stats'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -154,6 +159,17 @@ def exercise(exe, private_display, url):
             key('d')
             time.sleep(.2)
             assert before == band(), 'danmaku toggle did not clear the surface'
+
+            def status_band():
+                return win.get_image(0, 450, 960, 90, X.ZPixmap, 0xffffff).data
+
+            clean = status_band()
+            key('i')
+            time.sleep(1.3)
+            assert status_band() != clean, 'diagnostic counters not rendered'
+            key('i')
+            time.sleep(.18)
+            assert status_band() == clean, 'diagnostic counters not dismissed'
             key('Escape')
             proc.wait(timeout=5)
             report = proc.stdout.read().decode('ascii')
@@ -162,7 +178,7 @@ def exercise(exe, private_display, url):
             assert int(stats['swaps']) > 10 and int(stats['video']) > 5
             assert int(stats['uploads']) == 1, 'text uploaded more than once'
             assert '/sample.flv' not in report and 'X-Check' not in report
-            print('PASS: video, headers, handoff, scrolling, pause/resume, hide and exit')
+            print('PASS: video, headers, handoff, scrolling, pause/resume, hide, stats and exit')
             print(report.strip())
         finally:
             if proc.poll() is None:

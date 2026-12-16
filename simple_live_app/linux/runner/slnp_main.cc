@@ -2,7 +2,7 @@
 // Optional Linux/X11 fullscreen companion. Build without Flutter:
 // c++ -O2 -std=c++17 -pthread slnp_main.cc -o simple_live_native $(pkg-config --cflags --libs mpv epoxy x11 xpresent xrandr pangocairo)
 // Escape/Q/right click: return to Simple Live. Space: pause. D: comments.
-// M: mute. Up/Down: session volume. No display-mode or desktop changes.
+// M: mute. Up/Down: session volume. I: timing counters. No display-mode changes.
 #include "slnp_overlay.h"
 
 #include <epoxy/egl.h>
@@ -161,6 +161,7 @@ class Player {
     mpv_set_wakeup_callback(mpv_, wake, this);
     mpv_render_context_set_update_callback(render_, wake, this);
     require(mpv_observe_property(mpv_, 1, "video-out-params", MPV_FORMAT_NODE) >= 0);
+    mpv_observe_property(mpv_, 2, "hwdec-current", MPV_FORMAT_STRING);
     const char* args[] = {"loadfile", request.url.c_str(), "replace", nullptr};
     require(mpv_command_async(mpv_, 1, args) >= 0);
   }
@@ -190,7 +191,8 @@ class Player {
       }
       const double now = now_ms();
       if (!active_ && now - startup > 14000) return 3;
-      bool tick = pump_x11();
+      const bool from_present = pump_x11();
+      bool tick = from_present;
       if (tick) last_present = now;
       // XPresent follows the window's actual output. If unavailable or stalled,
       // pace from the active RandR mode, never from the video FPS.
@@ -201,7 +203,9 @@ class Player {
       if (tick && active_ && !quit_) {
         const double t = (paused_ ? pause_at_ : now) - frozen_ms_;
         const bool moving = !paused_ && overlay_->advance(width_, height_, t);
-        if (moving || dirty_) present(t);
+        if (show_stats_) update_stats(now, from_present);
+        const bool status_changed = overlay_->update_status();
+        if (moving || dirty_ || status_changed) present(t);
       }
       if (quit_) break;
       pollfd fds[] = {{STDIN_FILENO, POLLIN, 0}, {ConnectionNumber(display_), POLLIN, 0},
@@ -320,6 +324,12 @@ class Player {
       case XK_Escape: case XK_q: quit_ = true; break;
       case XK_d: overlay_->visible = !overlay_->visible; dirty_ = true; break;
       case XK_m: muted_ = !muted_; flag("mute", muted_); break;
+      case XK_i:
+        show_stats_ = !show_stats_;
+        last_stats_ms_ = 0;
+        overlay_->status(show_stats_ ? "Sampling..." : "");
+        dirty_ = true;
+        break;
       case XK_space:
         if (!paused_) pause_at_ = now_ms();
         else frozen_ms_ += now_ms() - pause_at_;
@@ -369,9 +379,15 @@ class Player {
         quit_ = failed_ = true;
         return;
       }
-      if (e->event_id != MPV_EVENT_PROPERTY_CHANGE || e->reply_userdata != 1) continue;
+      if (e->event_id != MPV_EVENT_PROPERTY_CHANGE) continue;
       const auto* p = static_cast<const mpv_event_property*>(e->data);
-      if (!p || p->format != MPV_FORMAT_NODE || !p->data) continue;
+      if (e->reply_userdata == 2) {
+        const char* decoder = p && p->format == MPV_FORMAT_STRING && p->data
+            ? *static_cast<const char* const*>(p->data) : nullptr;
+        decoder_ = decoder ? decoder : "-";
+        continue;
+      }
+      if (e->reply_userdata != 1 || !p || p->format != MPV_FORMAT_NODE || !p->data) continue;
       const auto* node = static_cast<const mpv_node*>(p->data);
       if (node->format != MPV_FORMAT_NODE_MAP) continue;
       const auto* list = node->u.list;
@@ -415,6 +431,30 @@ class Player {
       dirty_ = true;
     }
   }
+  // Local diagnostics, not a claim about panel scanout or encoded source FPS.
+  void update_stats(double now, bool from_present) {
+    if (last_stats_ms_ == 0) {
+      last_stats_ms_ = now;
+      base_frames_ = frames_;
+      base_swaps_ = swaps_;
+      ticks_ = 0;
+      return;
+    }
+    ++ticks_;
+    const double seconds = (now - last_stats_ms_) / 1000.;
+    if (seconds < 1.) return;
+    char text[192];
+    std::snprintf(text, sizeof(text),
+                  "%s %.1f/s   Swap %.1f/s   Video %.1f/s   %dx%d   HW: %.24s",
+                  from_present ? "XPresent" : "Timer", ticks_ / seconds,
+                  (swaps_ - base_swaps_) / seconds, (frames_ - base_frames_) / seconds,
+                  video_w_, video_h_, decoder_.c_str());
+    overlay_->status(text);
+    ticks_ = 0;
+    base_swaps_ = swaps_;
+    base_frames_ = frames_;
+    last_stats_ms_ = now;
+  }
   void present(double time_ms) {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glUseProgram(0);
@@ -435,7 +475,7 @@ class Player {
     const double scale = std::min(double(width_) / video_w_, double(height_) / video_h_);
     const double w = video_w_ * scale, h = video_h_ * scale;
     quad(video_, (width_ - w) / 2., (height_ - h) / 2., w, h, true);
-    overlay_->draw(width_, time_ms);
+    overlay_->draw(width_, height_, time_ms);
     glBindTexture(GL_TEXTURE_2D, 0);
     glDisable(GL_TEXTURE_2D);
     glMatrixMode(GL_PROJECTION);
@@ -467,6 +507,10 @@ class Player {
   int video_w_ = 0, video_h_ = 0;
   GLuint fbo_ = 0, video_ = 0;
   unsigned long frames_ = 0, swaps_ = 0;
+  bool show_stats_ = false;
+  double last_stats_ms_ = 0;
+  unsigned long ticks_ = 0, base_frames_ = 0, base_swaps_ = 0;
+  std::string decoder_ = "-";
 };
 }  // namespace slnp
 

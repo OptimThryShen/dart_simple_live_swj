@@ -22,10 +22,21 @@ class LinuxNativePlayer {
   Process? _child;
   bool _closed = false;
   bool _taken = false;
-  bool _sending = false;
   int _inFlight = 0;
+  Future<void> _writes = Future<void>.value();
+  Future<void>? _closing;
 
   static String _encode(String text) => base64Encode(utf8.encode(text));
+
+  // IOSink is bound while a flush is pending. Serialize control messages and
+  // bounded comment bursts, including shutdown, through a single writer.
+  Future<void> _write(Process p, String data) {
+    return _writes = _writes.then((_) async {
+      if (_closed) return;
+      p.stdin.write(data);
+      await p.stdin.flush().timeout(const Duration(seconds: 4));
+    });
+  }
 
   Future<void> prepare({
     required String url,
@@ -114,8 +125,7 @@ class LinuxNativePlayer {
       throw StateError('Cancelled while spawning');
     }
     try {
-      process.stdin.write(request.toString());
-      await process.stdin.flush().timeout(const Duration(seconds: 4));
+      await _write(process, request.toString());
       if (!await ready.future.timeout(const Duration(seconds: 12)) || _closed) {
         throw StateError('Native video unavailable');
       }
@@ -130,8 +140,7 @@ class LinuxNativePlayer {
   Future<int> takeAndWait() async {
     final p = _child;
     if (_closed || p == null || _taken) throw StateError('No native player');
-    p.stdin.writeln('TAKE');
-    await p.stdin.flush();
+    await _write(p, 'TAKE\n');
     _taken = true;
     return p.exitCode;
   }
@@ -143,40 +152,35 @@ class LinuxNativePlayer {
         p == null ||
         text.isEmpty ||
         text.length > 4096 ||
-        _inFlight >= 128)
+        _inFlight >= 128) {
       return;
+    }
     final bytes = utf8.encode(text);
     if (bytes.length > 4096) return;
-    try {
-      p.stdin.writeln('D\t${rgb & 0xffffff}\t${base64Encode(bytes)}');
-      ++_inFlight;
-      if (!_sending) unawaited(_flushComments(p));
-    } catch (_) {
-      unawaited(close());
-    }
+    ++_inFlight;
+    unawaited(
+      _sendComment(p, 'D\t${rgb & 0xffffff}\t${base64Encode(bytes)}\n'),
+    );
   }
 
-  Future<void> _flushComments(Process p) async {
-    _sending = true;
+  Future<void> _sendComment(Process p, String data) async {
     try {
-      while (_inFlight > 0 && !_closed) {
-        final sent = _inFlight;
-        await p.stdin.flush().timeout(const Duration(seconds: 3));
-        _inFlight -= sent;
-      }
+      await _write(p, data);
     } catch (_) {
       unawaited(close());
     } finally {
-      _sending = false;
+      --_inFlight;
     }
   }
 
-  Future<void> close() async {
-    if (_closed) return;
+  Future<void> close() => _closing ??= _shutdown();
+
+  Future<void> _shutdown() async {
     _closed = true;
     final p = _child;
     if (p == null) return;
     try {
+      await _writes.timeout(const Duration(milliseconds: 350));
       p.stdin.writeln('QUIT');
       await p.stdin.close().timeout(const Duration(milliseconds: 350));
     } catch (_) {
