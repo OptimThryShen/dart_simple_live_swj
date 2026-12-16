@@ -187,6 +187,100 @@ def check_recovery(exe, private_display, url, env):
             d.close()
 
 
+def check_mouse(exe, private_display, url, env):
+    # Only send XTEST events to the private Xvfb server, never the desktop.
+    d = display.Display(private_display)
+    root = d.screen().root
+    xfixes = d.has_extension('XFIXES')
+    if xfixes:
+        d.xfixes_query_version()
+
+    def click(button=1):
+        xtest.fake_input(d, X.ButtonPress, button)
+        xtest.fake_input(d, X.ButtonRelease, button)
+        d.sync()
+
+    def move(x, y):
+        win.warp_pointer(x, y)
+        d.sync()
+        time.sleep(.12)
+
+    def bar():
+        return win.get_image(0, 470, 960, 46, X.ZPixmap, 0xffffff).data
+
+    try:
+        for action, result in [('exit', 0), ('double', 0), ('menus', 10), ('right', 0)]:
+            with subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=env) as proc:
+                try:
+                    send(proc, 'SLNP1\t26\t400\t4000\t600\t8\t800\t0\t0\t0\t0\t1')
+                    send(proc, 'H\tX-Check\t' + encoded('a,b'))
+                    send(proc, 'OPEN\t' + encoded(url))
+                    assert select.select([proc.stdout], [], [], 10)[0]
+                    assert proc.stdout.readline() == b'READY\n'
+                    send(proc, 'TAKE')
+                    deadline = time.monotonic() + 3
+                    while time.monotonic() < deadline:
+                        windows = [w for w in root.query_tree().children
+                                   if w.get_attributes().map_state == X.IsViewable]
+                        if windows:
+                            break
+                        time.sleep(.04)
+                    win, = windows
+                    move(460, 240)
+                    if action == 'exit':
+                        shown = bar()
+                        time.sleep(3.05)
+                        hidden = bar()
+                        assert shown != hidden, 'idle toolbar did not hide'
+                        if xfixes:
+                            assert not any(d.xfixes_get_cursor_image(win).cursor_image)
+                        move(460, 230)
+                        assert bar() == shown, 'pointer did not restore controls'
+                        if xfixes:
+                            assert any(d.xfixes_get_cursor_image(win).cursor_image)
+                        for x in (120, 208, 486, 574):  # play/mute/comments/stats
+                            move(x, 492)
+                            before = bar()
+                            click()
+                            time.sleep(.16)
+                            assert bar() != before, ('control did not toggle', x)
+                            click()
+                            time.sleep(.12)
+                        move(279, 492)
+                        xtest.fake_input(d, X.ButtonPress, 1)
+                        d.sync()
+                        time.sleep(.12)
+                        low = bar()
+                        move(364, 492)
+                        xtest.fake_input(d, X.ButtonRelease, 1)
+                        d.sync()
+                        time.sleep(.15)
+                        assert bar() != low, 'volume drag had no effect'
+                        high = bar()
+                        click(5)
+                        time.sleep(.15)
+                        assert bar() != high, 'volume wheel had no effect'
+                        move(810, 492)
+                        click()
+                    elif action == 'double':
+                        click()
+                        time.sleep(.08)
+                        click()
+                    elif action == 'menus':
+                        move(687, 492)
+                        click()
+                    else:
+                        click(3)
+                    assert proc.wait(timeout=4) == result, (action, proc.returncode)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+        print('PASS: mouse reveal/idle, toolbar, volume, double-click, right-click and menu handoff')
+    finally:
+        d.close()
+
+
 def exercise(exe, private_display, url):
     env = dict(os.environ, DISPLAY=private_display, LIBGL_ALWAYS_SOFTWARE='1',
                MESA_SHADER_CACHE_DISABLE='true', XAUTHORITY='/dev/null', NO_PROXY='127.0.0.1',
@@ -199,6 +293,7 @@ def exercise(exe, private_display, url):
         # and a graceful, non-SIGKILL exit through the production pipe writer.
         subprocess.run(['dart', sys.argv[2], exe], input=(url + '\n').encode(),
                        env=env, check=True, timeout=28)
+    check_mouse(exe, private_display, url, env)
     check_recovery(exe, private_display, url, env)
     d = display.Display(private_display)
     root = d.screen().root
@@ -265,6 +360,8 @@ def exercise(exe, private_display, url):
             def status_band():
                 return win.get_image(0, 450, 960, 90, X.ZPixmap, 0xffffff).data
 
+            # The initial mouse toolbar times out before capturing the bare HUD area.
+            time.sleep(2.1)
             clean = status_band()
             key('i')
             time.sleep(1.3)

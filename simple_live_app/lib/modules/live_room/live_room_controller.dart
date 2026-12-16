@@ -35,6 +35,7 @@ import 'package:simple_live_app/services/db_service.dart';
 import 'package:simple_live_app/services/ios_audio_session_service.dart';
 import 'package:simple_live_app/services/follow_service.dart';
 import 'package:simple_live_app/services/live_subtitle_service.dart';
+import 'package:simple_live_app/services/local_storage_service.dart';
 import 'package:simple_live_app/services/mpv_options_service.dart';
 import 'package:simple_live_app/widgets/filter_button.dart';
 import 'package:simple_live_app/widgets/desktop_refresh_button.dart';
@@ -84,6 +85,14 @@ class LiveRoomController extends PlayerController
   LinuxNativePlayer? _nativePlayer;
   bool _nativeOwnsPlayback = false;
   bool get nativeFullscreenAvailable => LinuxNativePlayer.supported;
+  static const _nativePreferenceKey = 'LinuxPreferNativeFullscreen';
+  late final preferNativeFullscreen = LocalStorageService.instance
+      .getValue<bool>(_nativePreferenceKey, true).obs;
+
+  void selectFullscreenMode(bool native) {
+    preferNativeFullscreen.value = native;
+    LocalStorageService.instance.setValue(_nativePreferenceKey, native);
+  }
 
   @override
   int get playbackMediaGeneration => _playbackMediaGeneration;
@@ -2057,16 +2066,43 @@ class LiveRoomController extends PlayerController
     await session?.close();
   }
 
-  /// Opt-in X11 fullscreen. Keep Flutter playing until native video is ready;
-  /// then release its decoder and connection instead of playing two streams.
-  Future<void> openNativeFullscreen(double scale) async {
-    if (!nativeFullscreenAvailable || _nativePlayer != null ||
-        _roomDisposed || _roomSwitching || isPlayerClosing ||
-        _autoExitCompleting || _playerReopeningFuture != null ||
-        listenMode.value || !liveStatus.value || !player.state.playing ||
-        currentLineIndex < 0 || currentLineIndex >= playUrls.length) {
+  bool get _canStartNative => nativeFullscreenAvailable && _nativePlayer == null &&
+      !_roomDisposed && !_roomSwitching && !isPlayerClosing && !_autoExitCompleting &&
+      _playerReopeningFuture == null && !listenMode.value && liveStatus.value &&
+      player.state.playing && currentLineIndex >= 0 && currentLineIndex < playUrls.length;
+
+  // The fullscreen button, player double tap and desktop shortcut share this
+  // route. An unavailable companion, startup or paused stream uses Flutter.
+  @override
+  Future<void> enterFullScreen() async {
+    if (_nativePlayer != null) return;
+    if (!smallWindowState.value && !fullScreenState.value && _canStartNative &&
+        preferNativeFullscreen.value) {
+      await openNativeFullscreen(_fullscreenScale);
       return;
     }
+    await super.enterFullScreen();
+  }
+
+  double get _fullscreenScale {
+    final context = globalPlayerKey.currentContext ?? Get.context;
+    return context == null ? 1.0 : View.of(context).devicePixelRatio;
+  }
+
+  // A one-off return from the standard menu does not change the preference.
+  Future<void> switchToNativeFullscreen() async {
+    if (!_canStartNative) return;
+    final scale = _fullscreenScale;
+    if (fullScreenState.value) await exitFull();
+    if (_canStartNative) await openNativeFullscreen(scale);
+  }
+
+  /// Keep Flutter playing until native video is ready; then release its
+  /// decoder and connection instead of playing two streams.
+  Future<void> openNativeFullscreen(double scale) async {
+    if (!_canStartNative) return;
+    clearTransientPlayerOverlays();
+    var wantStandardMenus = false;
     final load = _loadGeneration;
     final media = _playbackMediaGeneration;
     final session = LinuxNativePlayer();
@@ -2149,11 +2185,16 @@ class LiveRoomController extends PlayerController
       await player.stop();
       if (!current()) return;
       final result = await session.takeAndWait();
-      if (result != 0 && current()) {
+      // A deliberate menu handoff isn't a failed player or a normal Esc.
+      wantStandardMenus = result == LinuxNativePlayer.openMenusExitCode;
+      if (result != 0 && !wantStandardMenus && current()) {
         SmartDialog.showToast('原生播放已中断，正在恢复普通播放器');
       }
     } catch (_) {
-      if (current()) SmartDialog.showToast('原生全屏不可用，使用普通播放器');
+      if (current()) {
+        wantStandardMenus = true;
+        SmartDialog.showToast('原生全屏不可用，使用普通播放器');
+      }
     } finally {
       await session.close();
       if (identical(_nativePlayer, session)) {
@@ -2162,7 +2203,20 @@ class LiveRoomController extends PlayerController
         _nativeOwnsPlayback = false;
         _windowBlurredAt = null;
         _backgroundedAt = null;
-        if (restore) {
+        if (wantStandardMenus && _isCurrentLoad(load) &&
+            _playbackMediaGeneration == media && !_roomSwitching &&
+            !isPlayerClosing && !_autoExitCompleting) {
+          // Use the actual room controls for quality, line and danmaku
+          // settings, without duplicating their state in the companion.
+          try {
+            if (!fullScreenState.value) await super.enterFullScreen();
+            if (_isCurrentLoad(load) && !isPlayerClosing) showControls();
+          } catch (_) {
+            if (_isCurrentLoad(load)) SmartDialog.showToast('请在直播间调整设置');
+          }
+        }
+        if (restore && _isCurrentLoad(load) && !isPlayerClosing &&
+            _playbackMediaGeneration == media && _nativePlayer == null) {
           try {
             // Live URLs expire. Re-resolve the selected quality/line on return.
             await _reloadPlayUrls(silent: true);
@@ -2173,6 +2227,9 @@ class LiveRoomController extends PlayerController
               _nativePlayer == null && !isPlayerClosing && !_autoExitCompleting) {
             try {
               await initPlaylist();
+              if (wantStandardMenus && _isCurrentLoad(load) && !isPlayerClosing) {
+                showControls();
+              }
             } catch (_) {
               if (_isCurrentLoad(load)) SmartDialog.showToast('请刷新直播间以恢复播放');
             }

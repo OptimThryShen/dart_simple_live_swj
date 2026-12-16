@@ -86,7 +86,8 @@ printf '%s\n' \
     'Recommends: fonts-noto-cjk, libnotify-bin' \
     'Description: Simple Live with optional native X11 fullscreen playback' \
     ' Flutter live-room browser and an independent libmpv/EGL player.' \
-    ' Select the speedometer button to open the experimental native window.' \
+    ' Double-click to toggle fullscreen. Move the mouse for native controls.' \
+    ' Choose the standard fullscreen mode for all settings and menus.' \
     ' Press Esc to return, D for comments, Space to pause and I for stats.' \
     ' Uses the same user profile as Simple Live. Run one edition at a time.' \
     > "$root/DEBIAN/control"

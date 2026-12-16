@@ -3,10 +3,11 @@
 // c++ -O2 -std=c++17 -pthread slnp_main.cc -o simple_live_native $(pkg-config --cflags --libs mpv epoxy x11 xpresent xrandr pangocairo)
 // Escape/Q/right click: return to Simple Live. Space: pause. D: comments.
 // M: mute. Up/Down: volume. I: statistics. R: retry a live source in-place.
-#include "slnp_overlay.h"
+#include "slnp_controls.h"
 
 #include <epoxy/egl.h>
 #include <X11/Xatom.h>
+#include <X11/cursorfont.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/Xpresent.h>
 #include <X11/extensions/Xrandr.h>
@@ -99,6 +100,7 @@ class Player {
     if (wake_ >= 0) close(wake_);
     if (egl_ != EGL_NO_DISPLAY) {
       if (gl_ != EGL_NO_CONTEXT) {
+        controls_.reset();
         overlay_.reset();
         if (fbo_) glDeleteFramebuffers(1, &fbo_);
         if (video_) glDeleteTextures(1, &video_);
@@ -108,6 +110,9 @@ class Player {
       if (surface_ != EGL_NO_SURFACE) eglDestroySurface(egl_, surface_);
       eglTerminate(egl_);
     }
+    if (blank_cursor_) XFreeCursor(display_, blank_cursor_);
+    if (hand_cursor_) XFreeCursor(display_, hand_cursor_);
+    if (arrow_cursor_) XFreeCursor(display_, arrow_cursor_);
     if (window_) XDestroyWindow(display_, window_);
     if (colormap_) XFreeColormap(display_, colormap_);
     if (display_) XCloseDisplay(display_);
@@ -128,6 +133,8 @@ class Player {
     option("hwdec", request.settings.hardware ? "auto-safe" : "no");
     option("video-sync", "audio");
     recoverable_ = request.live_recovery;
+    controls_ = std::make_unique<Controls>();
+    controls_->resize(width_, height_, recoverable_);
     if (recoverable_) {
       // Keep the media core and GL surface alive when a live CDN closes.
       // A small reserve absorbs jitter; a dead connection must not hang
@@ -208,6 +215,10 @@ class Player {
       if (!active_ && now - startup > 14000) return 3;
       if (active_ && recoverable_) service_recovery(now);
       const bool from_present = pump_x11();
+      if (active_ && controls_->expire(now)) {
+        apply_cursor();
+        dirty_ = true;
+      }
       bool tick = from_present;
       if (tick) last_present = now;
       // XPresent follows the window's actual output. If unavailable or stalled,
@@ -234,7 +245,8 @@ class Player {
       std::printf("STATS video=%lu swaps=%lu uploads=%lu present=%d\n", frames_,
                   swaps_, overlay_->uploads, present_ ? 1 : 0);
     }
-    return failed_ ? 4 : 0;
+    // Exit 10 requests the Flutter fullscreen menus rather than a room exit.
+    return failed_ ? 4 : (request_menus_ ? 10 : 0);
   }
 
  private:
@@ -265,7 +277,8 @@ class Player {
     colormap_ = XCreateColormap(display_, root, visual->visual, AllocNone);
     XSetWindowAttributes attrs{};
     attrs.colormap = colormap_;
-    attrs.event_mask = StructureNotifyMask | KeyPressMask | ButtonPressMask | ExposureMask;
+    attrs.event_mask = StructureNotifyMask | KeyPressMask | ButtonPressMask |
+                       ButtonReleaseMask | PointerMotionMask | ExposureMask | FocusChangeMask;
     window_ = XCreateWindow(display_, root, 0, 0, width_, height_, 0, visual->depth,
                             InputOutput, visual->visual, CWColormap | CWEventMask, &attrs);
     XFree(visual);
@@ -284,10 +297,10 @@ class Player {
     const char zero = 0;
     Pixmap blank = XCreateBitmapFromData(display_, window_, &zero, 1, 1);
     XColor black{};
-    Cursor cursor = XCreatePixmapCursor(display_, blank, blank, &black, &black, 0, 0);
-    XDefineCursor(display_, window_, cursor);
-    XFreeCursor(display_, cursor);
+    blank_cursor_ = XCreatePixmapCursor(display_, blank, blank, &black, &black, 0, 0);
     XFreePixmap(display_, blank);
+    arrow_cursor_ = XCreateFontCursor(display_, XC_left_ptr);
+    hand_cursor_ = XCreateFontCursor(display_, XC_hand2);
     int event = 0, error = 0;
     present_ = XPresentQueryExtension(display_, &present_opcode_, &event, &error);
     if (present_) XPresentSelectInput(display_, window_, PresentCompleteNotifyMask);
@@ -395,6 +408,7 @@ class Player {
       request_tick(0);
       flag("mute", false);
       active_ = true;
+      reveal_controls(-1, -1);
       last_frame_ms_ = playing_since_ = now_ms();
       dirty_ = true;
     } else if (f[0] == "RELOAD" || f[0] == "MISS") {
@@ -408,11 +422,79 @@ class Player {
       require(false);
     }
   }
+  void apply_cursor() {
+    const Cursor next = !controls_->visible() ? blank_cursor_ :
+                        controls_->hand() ? hand_cursor_ : arrow_cursor_;
+    if (cursor_ != next) {
+      XDefineCursor(display_, window_, next);
+      XFlush(display_);
+      cursor_ = next;
+    }
+  }
+  void reveal_controls(int x, int y) {
+    if (controls_->reveal(now_ms(), x, y)) dirty_ = true;
+    apply_cursor();
+  }
+  void set_volume(double value) {
+    volume_ = std::clamp(value, 0., 130.);
+    mpv_set_property_async(mpv_, 0, "volume", MPV_FORMAT_DOUBLE, &volume_);
+    if (volume_ > 0 && muted_) {
+      muted_ = false;
+      flag("mute", false);
+    }
+    controls_->invalidate();
+    dirty_ = true;
+  }
+  void press(const XButtonEvent& ev) {
+    using Action = Controls::Action;
+    const bool was_visible = controls_->visible();
+    reveal_controls(ev.x, ev.y);
+    const auto hit = controls_->hit(ev.x, ev.y);
+    if (ev.button != Button1 || hit != Action::Outside) last_click_ = 0;
+    if (ev.button == Button3) { quit_ = true; return; }
+    if (ev.button == Button4 || ev.button == Button5) {
+      set_volume(volume_ + (ev.button == Button4 ? 5. : -5.));
+      return;
+    }
+    if (ev.button != Button1) return;
+    if (hit == Action::Outside) {
+      const auto t = static_cast<uint32_t>(ev.time);
+      if (last_click_ && t - last_click_ <= 400 &&
+          std::abs(ev.x - click_x_) <= 12 && std::abs(ev.y - click_y_) <= 12) {
+        quit_ = true;
+      }
+      last_click_ = t;
+      click_x_ = ev.x;
+      click_y_ = ev.y;
+      return;
+    }
+    // Never activate an invisible button on the first click after idle.
+    if (!was_visible) return;
+    switch (hit) {
+      case Action::Play: key(XK_space); break;
+      case Action::Mute: key(XK_m); break;
+      case Action::Volume:
+        controls_->set_dragging(true);
+        set_volume(controls_->volume_at(ev.x));
+        break;
+      case Action::Comments: key(XK_d); break;
+      case Action::Stats: key(XK_i); break;
+      case Action::Retry: key(XK_r); break;
+      case Action::Menus: request_menus_ = quit_ = true; break;
+      case Action::Exit: quit_ = true; break;
+      default: break;
+    }
+  }
   void key(KeySym k) {
+    controls_->invalidate();
+    dirty_ = true;
     switch (k) {
       case XK_Escape: case XK_q: quit_ = true; break;
       case XK_d: overlay_->visible = !overlay_->visible; dirty_ = true; break;
-      case XK_m: muted_ = !muted_; flag("mute", muted_); break;
+      case XK_m:
+        if (volume_ == 0) set_volume(30.);
+        else { muted_ = !muted_; flag("mute", muted_); }
+        break;
       case XK_r:
         if (recoverable_ && active_ && !paused_ &&
             (phase_ == Phase::Playing || phase_ == Phase::Stopped)) {
@@ -444,8 +526,7 @@ class Player {
         dirty_ = true;
         break;
       case XK_Up: case XK_Down:
-        volume_ = std::clamp(volume_ + (k == XK_Up ? 5. : -5.), 0., 130.);
-        mpv_set_property_async(mpv_, 0, "volume", MPV_FORMAT_DOUBLE, &volume_);
+        set_volume(volume_ + (k == XK_Up ? 5. : -5.));
         break;
     }
   }
@@ -456,11 +537,27 @@ class Player {
       XNextEvent(display_, &e);
       if (e.type == ClientMessage && static_cast<Atom>(e.xclient.data.l[0]) == wm_delete_) quit_ = true;
       if (e.type == KeyPress) key(XLookupKeysym(&e.xkey, 0));
-      if (e.type == ButtonPress && e.xbutton.button == Button3) quit_ = true;
+      if (active_ && e.type == ButtonPress) press(e.xbutton);
+      if (active_ && e.type == MotionNotify) {
+        reveal_controls(e.xmotion.x, e.xmotion.y);
+        if (controls_->dragging()) {
+          const int v = controls_->volume_at(e.xmotion.x);
+          if (v != volume_) set_volume(v);
+        }
+      }
+      if (active_ && e.type == ButtonRelease && e.xbutton.button == Button1) {
+        controls_->set_dragging(false);
+        reveal_controls(e.xbutton.x, e.xbutton.y);
+      }
+      if (e.type == FocusOut) {
+        controls_->set_dragging(false);
+        last_click_ = 0;
+      }
       if (e.type == Expose) dirty_ = true;
       if (e.type == ConfigureNotify) {
         width_ = std::max(1, e.xconfigure.width);
         height_ = std::max(1, e.xconfigure.height);
+        controls_->resize(width_, height_, recoverable_);
         dirty_ = true;
       }
       if (e.type == GenericEvent && e.xcookie.extension == present_opcode_ &&
@@ -627,7 +724,14 @@ class Player {
     const double scale = std::min(double(width_) / video_w_, double(height_) / video_h_);
     const double w = video_w_ * scale, h = video_h_ * scale;
     quad(video_, (width_ - w) / 2., (height_ - h) / 2., w, h, true);
-    overlay_->draw(width_, height_, time_ms);
+    overlay_->draw(width_, controls_->status_height(), time_ms);
+    const bool can_retry = !paused_ && (phase_ == Phase::Playing || phase_ == Phase::Stopped);
+    if (can_retry != retry_enabled_) {
+      retry_enabled_ = can_retry;
+      controls_->invalidate();
+    }
+    controls_->draw({paused_, muted_, overlay_->visible, show_stats_, can_retry,
+                     static_cast<int>(volume_)});
     glBindTexture(GL_TEXTURE_2D, 0);
     glDisable(GL_TEXTURE_2D);
     glMatrixMode(GL_PROJECTION);
@@ -639,6 +743,11 @@ class Player {
   }
 
   std::unique_ptr<Overlay> overlay_;
+  std::unique_ptr<Controls> controls_;
+  Cursor blank_cursor_ = 0, hand_cursor_ = 0, arrow_cursor_ = 0, cursor_ = 0;
+  uint32_t last_click_ = 0;
+  int click_x_ = 0, click_y_ = 0;
+  bool request_menus_ = false, retry_enabled_ = false;
   double volume_;
   Display* display_ = nullptr;
   Window window_ = 0;

@@ -7,6 +7,9 @@ import 'dart:io';
 /// pipe receives the stream URL, HTTP headers and already-filtered messages.
 /// No shell, on-disk queue, localhost RPC listener or separate account store.
 class LinuxNativePlayer {
+  // Matched by the explicit complete-menu action in slnp_main.cc.
+  static const openMenusExitCode = 10;
+
   LinuxNativePlayer({String? executable})
     : _executable = executable ?? _bundledExecutable;
 

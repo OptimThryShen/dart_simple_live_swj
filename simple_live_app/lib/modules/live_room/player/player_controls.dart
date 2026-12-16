@@ -142,7 +142,6 @@ Widget buildControls(
         _buildLiveSubtitleOverlay(videoState.context, controller),
         _buildNormalBottomBar(
           controller,
-          pixelRatio: MediaQuery.devicePixelRatioOf(videoState.context),
           isPortrait: isPortrait,
           volumeButtonKey: volumeButtonKey,
         ),
@@ -644,6 +643,11 @@ Widget _buildFullBottomBar(
                   size: 24,
                 ),
               ),
+            if (controller.nativeFullscreenAvailable)
+              TextButton(
+                onPressed: controller.switchToNativeFullscreen,
+                child: const Text('高刷全屏', style: TextStyle(color: Colors.white)),
+              ),
             IconButton(
               onPressed: () {
                 if (controller.smallWindowState.value) {
@@ -725,7 +729,6 @@ Widget _buildSmallWindowBottomBar(
 
 Widget _buildNormalBottomBar(
   LiveRoomController controller, {
-  required double pixelRatio,
   required bool isPortrait,
   required GlobalKey volumeButtonKey,
 }) {
@@ -854,12 +857,28 @@ Widget _buildNormalBottomBar(
                 ),
               ),
             if (controller.nativeFullscreenAvailable && !isPortrait)
-              IconButton(
-                tooltip: '原生全屏（实验） · Esc 返回 · D 弹幕 · 空格暂停 · I 统计',
-                onPressed: () => controller.openNativeFullscreen(pixelRatio),
-                icon: const Icon(Icons.speed, color: Colors.white),
+              PopupMenuButton<bool>(
+                tooltip: '选择双击或点击全屏按钮时的播放模式',
+                initialValue: controller.preferNativeFullscreen.value,
+                onSelected: controller.selectFullscreenMode,
+                itemBuilder: (_) => const [
+                  PopupMenuItem(value: true, child: Text('高刷全屏 · 原生播放器')),
+                  PopupMenuItem(value: false, child: Text('普通全屏 · 完整菜单')),
+                ],
+                child: SizedBox(
+                  height: 48,
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Text(controller.preferNativeFullscreen.value ? '高刷' : '普通',
+                        style: const TextStyle(color: Colors.white, fontSize: 14)),
+                    const Icon(Icons.arrow_drop_down, color: Colors.white),
+                  ]),
+                ),
               ),
             IconButton(
+              tooltip: controller.nativeFullscreenAvailable &&
+                      controller.preferNativeFullscreen.value
+                  ? '高刷全屏（也可双击画面）'
+                  : '全屏',
               onPressed: controller.enterFullScreen,
               icon: const Icon(
                 Remix.fullscreen_line,
