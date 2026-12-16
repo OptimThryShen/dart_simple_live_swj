@@ -87,6 +87,8 @@ class Controls {
   GLuint id_ = 0;
   Action hover_ = Action::Outside;
 
+ public:
+  // Shared drawing primitives for the in-place settings panel.
   static void rect(cairo_t* c, double x, double y, double w, double h, double r) {
     cairo_new_sub_path(c);
     cairo_arc(c, x+w-r, y+r, r, -kPi/2, 0);
@@ -107,6 +109,7 @@ class Controls {
     cairo_line_to(c, x2, y2);
   }
   static void accent(cairo_t* c) { cairo_set_source_rgb(c, .42, .91, .86); }
+ private:
   static const char* hint(Action a) {
     switch (a) {
       case Action::Play: return "空格 · 暂停或继续";
@@ -115,7 +118,7 @@ class Controls {
       case Action::Comments: return "D · 显示或隐藏弹幕";
       case Action::Stats: return "I · 播放统计";
       case Action::Retry: return "R · 重新获取直播线路";
-      case Action::Menus: return "切换到普通全屏 · 画质、线路、弹幕设置";
+      case Action::Menus: return "画质、线路、弹幕设置";
       case Action::Exit: return "双击画面或按 Esc 返回";
       default: return nullptr;
     }
@@ -217,7 +220,7 @@ class Controls {
         case Action::Comments: name = "弹幕"; break;
         case Action::Stats: name = "统计"; break;
         case Action::Retry: name = "重连"; break;
-        case Action::Menus: name = "完整菜单"; break;
+        case Action::Menus: name = "播放设置"; break;
         case Action::Exit: name = "退出全屏"; break;
         default: break;
       }

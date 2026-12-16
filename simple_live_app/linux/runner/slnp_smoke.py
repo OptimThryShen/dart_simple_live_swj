@@ -64,7 +64,8 @@ def fixture():
     normal = make_clip(200, '0xffff0000')
     short = make_clip(36, '0xff00ff00')
     stalled = make_clip(360, '0xffff0000')
-    clips = {'/sample.flv': normal, '/short.flv': short, '/stalled.flv': stalled}
+    clips = {'/sample.flv': normal, '/short.flv': short, '/stalled.flv': stalled,
+             '/other.flv': make_clip(200, '0xff00ff00')}
     release = threading.Event()
     stalled_once = threading.Event()
 
@@ -209,7 +210,7 @@ def check_mouse(exe, private_display, url, env):
         return win.get_image(0, 470, 960, 46, X.ZPixmap, 0xffffff).data
 
     try:
-        for action, result in [('exit', 0), ('double', 0), ('menus', 10), ('right', 0)]:
+        for action, result in [('exit', 0), ('double', 0), ('menus', 0), ('right', 0)]:
             with subprocess.Popen([exe], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, env=env) as proc:
                 try:
@@ -268,7 +269,68 @@ def check_mouse(exe, private_display, url, env):
                         time.sleep(.08)
                         click()
                     elif action == 'menus':
+                        # 960x540: the native settings sheet starts at (460,78).
+                        def expect(line):
+                            assert select.select([proc.stdout], [], [], 5)[0], ('timeout', line)
+                            assert proc.stdout.readline().decode().strip() == line, line
+
+                        def same_window(channel):
+                            deadline = time.monotonic() + 3
+                            while time.monotonic() < deadline:
+                                assert win.get_attributes().map_state == X.IsViewable
+                                if win.get_image(120, 145, 1, 1, X.ZPixmap, 0xffffff).data[channel] > 180:
+                                    return
+                                time.sleep(.04)
+                            raise AssertionError('selected stream not shown')
+
+                        send(proc, 'MENU\t0\t0\t2\t1000\t26\t' + encoded('原画\n高清'))
                         move(687, 492)
+                        click()
+                        same_window(2)
+                        move(750, 175)
+                        click()
+                        expect('SELECT\t1\tQ\t1')
+                        other = url.replace('sample.flv', 'other.flv')
+                        send(proc, 'SOURCE\t1\t1\t0\t2\t' + encoded(other))
+                        expect('APPLIED\t1')
+                        same_window(1)
+                        move(635, 110)
+                        click()
+                        move(750, 175)
+                        click()
+                        expect('SELECT\t2\tL\t1')
+                        send(proc, 'SOURCE\t2\t1\t1\t2\t' + encoded(url))
+                        expect('APPLIED\t2')
+                        same_window(2)
+                        move(565, 175)
+                        click()
+                        expect('SELECT\t3\tL\t0')
+                        send(proc, 'UNAVAILABLE\t3')
+                        time.sleep(.15)
+                        same_window(2)
+                        # A rejected media URL must roll back, not exit. Use a
+                        # new choice to confirm the renderer can still switch.
+                        click()
+                        expect('SELECT\t4\tL\t0')
+                        bad = url.replace('sample.flv', 'rejected.flv')
+                        send(proc, 'SOURCE\t4\t1\t0\t2\t' + encoded(bad))
+                        time.sleep(.9)
+                        same_window(2)
+                        click()
+                        expect('SELECT\t5\tL\t0')
+                        send(proc, 'SOURCE\t5\t1\t0\t2\t' + encoded(other))
+                        expect('APPLIED\t5')
+                        same_window(1)
+                        move(750, 110)
+                        click()
+                        for row, value in enumerate([500, 25, 3000, 7, 700]):
+                            move(685, 169 + row * 44)
+                            click()
+                            expect(f'STYLE\t{row}\t{value}')
+                        move(330, 180)
+                        click()
+                        same_window(1)
+                        move(810, 492)
                         click()
                     else:
                         click(3)
@@ -276,7 +338,7 @@ def check_mouse(exe, private_display, url, env):
                 finally:
                     if proc.poll() is None:
                         proc.kill()
-        print('PASS: mouse reveal/idle, toolbar, volume, double-click, right-click and menu handoff')
+        print('PASS: cursor, volume, double/right-click, in-place quality/line changes and danmaku styles')
     finally:
         d.close()
 

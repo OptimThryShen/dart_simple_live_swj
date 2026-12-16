@@ -3,7 +3,7 @@
 // c++ -O2 -std=c++17 -pthread slnp_main.cc -o simple_live_native $(pkg-config --cflags --libs mpv epoxy x11 xpresent xrandr pangocairo)
 // Escape/Q/right click: return to Simple Live. Space: pause. D: comments.
 // M: mute. Up/Down: volume. I: statistics. R: retry a live source in-place.
-#include "slnp_controls.h"
+#include "slnp_panel.h"
 
 #include <epoxy/egl.h>
 #include <X11/Xatom.h>
@@ -84,7 +84,8 @@ class Pipe {
 class Player {
  public:
   explicit Player(const Settings& settings)
-      : overlay_(std::make_unique<Overlay>(settings)), volume_(settings.volume) {}
+      : overlay_(std::make_unique<Overlay>(settings)), settings_(settings),
+        volume_(settings.volume) {}
   Player(const Player&) = delete;
   Player& operator=(const Player&) = delete;
 
@@ -100,6 +101,7 @@ class Player {
     if (wake_ >= 0) close(wake_);
     if (egl_ != EGL_NO_DISPLAY) {
       if (gl_ != EGL_NO_CONTEXT) {
+        panel_.reset();
         controls_.reset();
         overlay_.reset();
         if (fbo_) glDeleteFramebuffers(1, &fbo_);
@@ -135,11 +137,14 @@ class Player {
     recoverable_ = request.live_recovery;
     controls_ = std::make_unique<Controls>();
     controls_->resize(width_, height_, recoverable_);
+    panel_ = std::make_unique<PlaybackPanel>();
+    panel_->resize(width_, height_);
+    source_ = request.url;
+    option("idle", "yes");
     if (recoverable_) {
       // Keep the media core and GL surface alive when a live CDN closes.
       // A small reserve absorbs jitter; a dead connection must not hang
       // forever on the old URL. Only the parent can resolve a fresh one.
-      option("idle", "yes");
       option("cache", "yes");
       option("cache-pause", "yes");
       option("cache-pause-wait", "1.2");
@@ -213,9 +218,14 @@ class Player {
       }
       const double now = now_ms();
       if (!active_ && now - startup > 14000) return 3;
-      if (active_ && recoverable_) service_recovery(now);
+      if (active_ && request_pending_ && now >= select_deadline_) {
+        request_pending_ = false;
+        panel_->note("获取超时，仍在播放原线路");
+        dirty_ = true;
+      }
+      if (active_ && (recoverable_ || switching_)) service_recovery(now);
       const bool from_present = pump_x11();
-      if (active_ && controls_->expire(now)) {
+      if (active_ && !panel_->open() && controls_->expire(now)) {
         apply_cursor();
         dirty_ = true;
       }
@@ -245,8 +255,7 @@ class Player {
       std::printf("STATS video=%lu swaps=%lu uploads=%lu present=%d\n", frames_,
                   swaps_, overlay_->uploads, present_ ? 1 : 0);
     }
-    // Exit 10 requests the Flutter fullscreen menus rather than a room exit.
-    return failed_ ? 4 : (request_menus_ ? 10 : 0);
+    return failed_ ? 4 : 0;
   }
 
  private:
@@ -335,6 +344,26 @@ class Player {
   static constexpr int kMaxRetries = 3;
 
   void retry_later(double now) {
+    if (request_pending_) {
+      request_pending_ = false;
+      panel_->note("线路已中断，请稍后重试");
+    }
+    if (switching_) {
+      if (!rollback_) {
+        rollback_ = true;
+        panel_->note("新线路不可用，正在恢复");
+        dirty_ = true;
+        if (start_load(source_)) return;
+      }
+      rollback_ = switching_ = false;
+      panel_->note("切换失败");
+      if (!recoverable_) {
+        phase_ = Phase::Stopped;
+        overlay_->status("线路不可用 · 请重新选择画质或线路");
+        dirty_ = true;
+        return;
+      }
+    }
     if (attempt_ >= kMaxRetries) {
       phase_ = Phase::Stopped;
       overlay_->status("直播暂时中断 · R 重试 · Esc 返回");
@@ -390,12 +419,65 @@ class Player {
       return;
     }
     require(f.size() == 3);
-    const auto url = stream_url(f[2]);
+    source_ = stream_url(f[2]);
+    if (!start_load(source_)) retry_later(now_ms());
+  }
+
+  bool start_load(const std::string& url) {
     phase_ = Phase::Loading;
     loaded_ = false;
     deadline_ = now_ms() + 12000;
     const char* args[] = {"loadfile", url.c_str(), "replace", nullptr};
-    if (mpv_command_async(mpv_, 1, args) < 0) retry_later(now_ms());
+    return mpv_command_async(mpv_, 1, args) >= 0;
+  }
+
+  void select_source(bool quality, int index) {
+    if (request_pending_ || switching_ ||
+        (phase_ != Phase::Playing && phase_ != Phase::Stopped)) {
+      panel_->note("正在切换，请稍候");
+      return;
+    }
+    if (paused_) { panel_->note("请先恢复播放"); return; }
+    request_pending_ = true;
+    select_deadline_ = now_ms()+15000;
+    panel_->note("正在获取播放地址…");
+    std::printf("SELECT\t%d\t%s\t%d\n", ++selection_id_, quality ? "Q" : "L", index);
+    std::fflush(stdout);
+  }
+
+  void source_reply(const std::vector<std::string_view>& f) {
+    if (f.size()<2 || !request_pending_ || number(f[1],1,2147483647)!=selection_id_) return;
+    request_pending_ = false;
+    dirty_ = true;
+    if (f[0]=="UNAVAILABLE" || paused_ ||
+        (phase_!=Phase::Playing && phase_!=Phase::Stopped)) {
+      panel_->note("未能切换，已保留原选择");
+      return;
+    }
+    require(f.size()==6);
+    next_quality_=number(f[2],0,panel_->count()-1);
+    next_count_=number(f[4],1,512);
+    next_line_=number(f[3],0,next_count_-1);
+    candidate_=stream_url(f[5]);
+    switching_=true;
+    rollback_=false;
+    panel_->note("正在连接新线路…");
+    if (!start_load(candidate_)) retry_later(now_ms());
+  }
+
+  void finish_selection() {
+    if (!switching_) return;
+    switching_=false;
+    if (rollback_) {
+      rollback_=false;
+      panel_->note("切换失败，已恢复原线路");
+    } else {
+      source_=std::move(candidate_);
+      panel_->applied(next_quality_,next_line_,next_count_);
+      // Persist a selection only after the first actual frame, never on click.
+      std::printf("APPLIED\t%d\n",selection_id_);
+      std::fflush(stdout);
+    }
   }
 
   void command(const std::string& line) {
@@ -411,6 +493,11 @@ class Player {
       reveal_controls(-1, -1);
       last_frame_ms_ = playing_since_ = now_ms();
       dirty_ = true;
+    } else if (f[0] == "MENU" && active_) {
+      panel_->configure(f);
+      dirty_ = true;
+    } else if ((f[0] == "SOURCE" || f[0] == "UNAVAILABLE") && active_) {
+      source_reply(f);
     } else if (f[0] == "RELOAD" || f[0] == "MISS") {
       reply(f);
     } else if (f[0] == "D" && active_) {
@@ -424,7 +511,7 @@ class Player {
   }
   void apply_cursor() {
     const Cursor next = !controls_->visible() ? blank_cursor_ :
-                        controls_->hand() ? hand_cursor_ : arrow_cursor_;
+                        (controls_->hand() || panel_->hand()) ? hand_cursor_ : arrow_cursor_;
     if (cursor_ != next) {
       XDefineCursor(display_, window_, next);
       XFlush(display_);
@@ -433,6 +520,7 @@ class Player {
   }
   void reveal_controls(int x, int y) {
     if (controls_->reveal(now_ms(), x, y)) dirty_ = true;
+    if (panel_->open() && panel_->hover(x, y)) dirty_ = true;
     apply_cursor();
   }
   void set_volume(double value) {
@@ -452,12 +540,35 @@ class Player {
     const auto hit = controls_->hit(ev.x, ev.y);
     if (ev.button != Button1 || hit != Action::Outside) last_click_ = 0;
     if (ev.button == Button3) { quit_ = true; return; }
+    if (panel_->open() && panel_->contains(ev.x, ev.y)) {
+      last_click_ = 0;
+      const int wheel = ev.button == Button4 ? 1 : (ev.button == Button5 ? -1 : 0);
+      if (ev.button != Button1 && !wheel) return;
+      const auto event = panel_->press(ev.x,ev.y,wheel,settings_);
+      using Kind = PlaybackPanel::Kind;
+      if (event.kind == Kind::PickQuality || event.kind == Kind::PickLine) {
+        select_source(event.kind == Kind::PickQuality, event.index);
+      } else if (event.kind == Kind::Style) {
+        overlay_->restyle(settings_, height_, (paused_ ? pause_at_ : now_ms())-frozen_ms_);
+        std::printf("STYLE\t%d\t%d\n",event.index,event.value);
+        std::fflush(stdout);
+      }
+      apply_cursor();
+      dirty_ = true;
+      return;
+    }
     if (ev.button == Button4 || ev.button == Button5) {
       set_volume(volume_ + (ev.button == Button4 ? 5. : -5.));
       return;
     }
     if (ev.button != Button1) return;
     if (hit == Action::Outside) {
+      if (panel_->open()) {
+        panel_->toggle();
+        last_click_ = 0;
+        dirty_ = true;
+        return;
+      }
       const auto t = static_cast<uint32_t>(ev.time);
       if (last_click_ && t - last_click_ <= 400 &&
           std::abs(ev.x - click_x_) <= 12 && std::abs(ev.y - click_y_) <= 12) {
@@ -480,7 +591,7 @@ class Player {
       case Action::Comments: key(XK_d); break;
       case Action::Stats: key(XK_i); break;
       case Action::Retry: key(XK_r); break;
-      case Action::Menus: request_menus_ = quit_ = true; break;
+      case Action::Menus: panel_->toggle(); dirty_ = true; break;
       case Action::Exit: quit_ = true; break;
       default: break;
     }
@@ -496,7 +607,7 @@ class Player {
         else { muted_ = !muted_; flag("mute", muted_); }
         break;
       case XK_r:
-        if (recoverable_ && active_ && !paused_ &&
+        if (recoverable_ && active_ && !paused_ && !request_pending_ &&
             (phase_ == Phase::Playing || phase_ == Phase::Stopped)) {
           attempt_ = 0;
           interrupt_stream(now_ms());
@@ -558,6 +669,7 @@ class Player {
         width_ = std::max(1, e.xconfigure.width);
         height_ = std::max(1, e.xconfigure.height);
         controls_->resize(width_, height_, recoverable_);
+        panel_->resize(width_, height_);
         dirty_ = true;
       }
       if (e.type == GenericEvent && e.xcookie.extension == present_opcode_ &&
@@ -588,9 +700,9 @@ class Player {
           const auto reason = static_cast<mpv_event_end_file*>(e->data)->reason;
           if (reason == MPV_END_FILE_REASON_REDIRECT) continue;
           // Our own stop/loadfile transition is not another network failure.
-          if (reason == MPV_END_FILE_REASON_STOP && active_ && recoverable_) continue;
+          if (reason == MPV_END_FILE_REASON_STOP && active_) continue;
         }
-        if (ready_ && recoverable_) {
+        if (ready_ && (recoverable_ || switching_)) {
           // If EOF arrives between READY and TAKE, defer recovery until
           // TAKE instead of killing the handoff after Flutter has stopped.
           if (phase_ == Phase::Playing || phase_ == Phase::Loading) retry_later(now_ms());
@@ -639,7 +751,7 @@ class Player {
     video_h_ = h;
   }
   void render_video() {
-    const bool watching = active_ && recoverable_;
+    const bool watching = active_ && (recoverable_ || switching_);
     bool fresh_frame = true;
     if (watching) {
       mpv_render_frame_info info{};
@@ -672,6 +784,7 @@ class Player {
       if (watching && fresh_frame) {
         last_frame_ms_ = now_ms();
         if (phase_ == Phase::Loading) {
+          finish_selection();
           phase_ = Phase::Playing;
           playing_since_ = last_frame_ms_;
           last_stats_ms_ = 0;
@@ -732,6 +845,7 @@ class Player {
     }
     controls_->draw({paused_, muted_, overlay_->visible, show_stats_, can_retry,
                      static_cast<int>(volume_)});
+    panel_->draw(settings_);
     glBindTexture(GL_TEXTURE_2D, 0);
     glDisable(GL_TEXTURE_2D);
     glMatrixMode(GL_PROJECTION);
@@ -747,7 +861,13 @@ class Player {
   Cursor blank_cursor_ = 0, hand_cursor_ = 0, arrow_cursor_ = 0, cursor_ = 0;
   uint32_t last_click_ = 0;
   int click_x_ = 0, click_y_ = 0;
-  bool request_menus_ = false, retry_enabled_ = false;
+  bool retry_enabled_ = false;
+  Settings settings_;
+  std::unique_ptr<PlaybackPanel> panel_;
+  std::string source_, candidate_;
+  bool request_pending_ = false, switching_ = false, rollback_ = false;
+  int selection_id_ = 0, next_quality_ = 0, next_line_ = 0, next_count_ = 0;
+  double select_deadline_ = 0;
   double volume_;
   Display* display_ = nullptr;
   Window window_ = 0;

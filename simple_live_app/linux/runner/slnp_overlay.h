@@ -151,7 +151,31 @@ inline void quad(GLuint id, double x, double y, double w, double h, bool flip) {
 
 class Overlay {
  public:
-  explicit Overlay(const Settings& s) : visible(s.visible), cfg_(s), raster_(s) {}
+  explicit Overlay(const Settings& s)
+      : visible(s.visible), cfg_(s), raster_(std::make_unique<Rasterizer>(s)) {}
+
+  void restyle(const Settings& next, int height, double now) {
+    // Preserve normalized positions when the user changes scroll duration.
+    if (next.duration_ms != cfg_.duration_ms) {
+      const double ratio = next.duration_ms / double(cfg_.duration_ms);
+      for (auto& item : items_) item.start = now - (now - item.start)*ratio;
+    }
+    if (next.font_px != cfg_.font_px) {
+      // Only new comments need fresh glyphs. Existing ones finish their trip.
+      raster_ = std::make_unique<Rasterizer>(next);
+      next_ = {};
+    }
+    cfg_ = next;
+    const double area = std::max(0, height - cfg_.top - cfg_.bottom)*cfg_.area/1000.;
+    const int rows = std::min(cfg_.rows, int(area/(cfg_.font_px*1.15)));
+    if (rows > 0) pitch_ = std::min(area / rows, cfg_.font_px * 3.6);
+    for (auto it = items_.begin(); it != items_.end();) {
+      if (it->row < rows) { ++it; continue; }
+      bytes_ -= static_cast<size_t>(it->w) * it->h * 4;
+      glDeleteTextures(1, &it->id);
+      it = items_.erase(it);
+    }
+  }
   ~Overlay() {
     if (status_id_) glDeleteTextures(1, &status_id_);
     for (auto& item : items_) glDeleteTextures(1, &item.id);
@@ -181,7 +205,7 @@ class Overlay {
     return true;
   }
   void add(Message msg) {
-    if (visible && cfg_.rows > 0 && cfg_.alpha > 0) raster_.push(std::move(msg));
+    if (visible && cfg_.rows > 0 && cfg_.alpha > 0) raster_->push(std::move(msg));
   }
   bool visible;
   unsigned long uploads = 0;
@@ -203,7 +227,7 @@ class Overlay {
       // Limit upload work in a single refresh. Keep only one waiting bitmap
       // when lanes are full, so the render loop never blocks on shaping.
       for (int n = 0; n < 4; ++n) {
-        if (next_.pixels.empty() && !raster_.pop(next_)) break;
+        if (next_.pixels.empty() && !raster_->pop(next_)) break;
         const int row = free_lane(width, rows, time_ms);
         if (row < 0 || items_.size() >= 512 ||
             bytes_ + next_.pixels.size() * 4 > 96 * 1024 * 1024) break;
@@ -253,8 +277,8 @@ class Overlay {
     for (int r = 0; r < rows; ++r) if (!checked[r]) return r;
     return -1;
   }
-  const Settings cfg_;
-  Rasterizer raster_;
+  Settings cfg_;
+  std::unique_ptr<Rasterizer> raster_;
   std::unique_ptr<Rasterizer> status_raster_;
   GLuint status_id_ = 0;
   int status_w_ = 0, status_h_ = 0;

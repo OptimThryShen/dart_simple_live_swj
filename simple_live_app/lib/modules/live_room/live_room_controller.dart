@@ -35,7 +35,6 @@ import 'package:simple_live_app/services/db_service.dart';
 import 'package:simple_live_app/services/ios_audio_session_service.dart';
 import 'package:simple_live_app/services/follow_service.dart';
 import 'package:simple_live_app/services/live_subtitle_service.dart';
-import 'package:simple_live_app/services/local_storage_service.dart';
 import 'package:simple_live_app/services/mpv_options_service.dart';
 import 'package:simple_live_app/widgets/filter_button.dart';
 import 'package:simple_live_app/widgets/desktop_refresh_button.dart';
@@ -85,14 +84,7 @@ class LiveRoomController extends PlayerController
   LinuxNativePlayer? _nativePlayer;
   bool _nativeOwnsPlayback = false;
   bool get nativeFullscreenAvailable => LinuxNativePlayer.supported;
-  static const _nativePreferenceKey = 'LinuxPreferNativeFullscreen';
-  late final preferNativeFullscreen = LocalStorageService.instance
-      .getValue<bool>(_nativePreferenceKey, true).obs;
-
-  void selectFullscreenMode(bool native) {
-    preferNativeFullscreen.value = native;
-    LocalStorageService.instance.setValue(_nativePreferenceKey, native);
-  }
+  int? _fullscreenRequestedAtLoad;
 
   @override
   int get playbackMediaGeneration => _playbackMediaGeneration;
@@ -2071,17 +2063,25 @@ class LiveRoomController extends PlayerController
       _playerReopeningFuture == null && !listenMode.value && liveStatus.value &&
       player.state.playing && currentLineIndex >= 0 && currentLineIndex < playUrls.length;
 
-  // The fullscreen button, player double tap and desktop shortcut share this
-  // route. An unavailable companion, startup or paused stream uses Flutter.
+  // One fullscreen route for the native Linux bundle. Other platforms and
+  // builds without the X11 companion keep their own existing player.
   @override
   Future<void> enterFullScreen() async {
-    if (_nativePlayer != null) return;
-    if (!smallWindowState.value && !fullScreenState.value && _canStartNative &&
-        preferNativeFullscreen.value) {
-      await openNativeFullscreen(_fullscreenScale);
+    if (!nativeFullscreenAvailable) {
+      await super.enterFullScreen();
       return;
     }
-    await super.enterFullScreen();
+    if (_nativePlayer != null || _roomDisposed || isPlayerClosing) return;
+    if (smallWindowState.value) await exitSmallWindow();
+    if (_canStartNative) {
+      _fullscreenRequestedAtLoad = null;
+      await openNativeFullscreen(_fullscreenScale);
+    } else if (_playerReopeningFuture != null || playUrls.isEmpty || currentLineIndex < 0) {
+      // Automatic fullscreen can arrive before the room has a stream URL.
+      _fullscreenRequestedAtLoad = _loadGeneration;
+    } else {
+      SmartDialog.showToast('请先播放直播后再进入全屏');
+    }
   }
 
   double get _fullscreenScale {
@@ -2089,12 +2089,17 @@ class LiveRoomController extends PlayerController
     return context == null ? 1.0 : View.of(context).devicePixelRatio;
   }
 
-  // A one-off return from the standard menu does not change the preference.
-  Future<void> switchToNativeFullscreen() async {
-    if (!_canStartNative) return;
-    final scale = _fullscreenScale;
-    if (fullScreenState.value) await exitFull();
-    if (_canStartNative) await openNativeFullscreen(scale);
+  Future<void> _enterWhenReady(int load, int media) async {
+    if (!player.state.playing) {
+      try {
+        await player.stream.playing.firstWhere((v) => v).timeout(const Duration(seconds: 6));
+      } catch (_) {
+        return;
+      }
+    }
+    if (_isCurrentLoad(load) && media == _playbackMediaGeneration && _canStartNative) {
+      await openNativeFullscreen(_fullscreenScale);
+    }
   }
 
   /// Keep Flutter playing until native video is ready; then release its
@@ -2102,7 +2107,6 @@ class LiveRoomController extends PlayerController
   Future<void> openNativeFullscreen(double scale) async {
     if (!_canStartNative) return;
     clearTransientPlayerOverlays();
-    var wantStandardMenus = false;
     final load = _loadGeneration;
     final media = _playbackMediaGeneration;
     final session = LinuxNativePlayer();
@@ -2111,14 +2115,59 @@ class LiveRoomController extends PlayerController
         _isCurrentLoad(load) && _playbackMediaGeneration == media &&
         !isPlayerClosing && !_autoExitCompleting;
     final settings = AppSettingsController.instance;
-    final selectedQuality = currentQuality;
-    final selectedLine = currentLineIndex;
+    var selectedQuality = currentQuality;
+    var selectedLine = currentLineIndex;
     final room = detail.value;
     final currentSite = site;
-    final known = playUrls.toList(growable: false);
+    var known = playUrls.toList(growable: false);
+    final headers = Map<String, String>.of(playHeaders ?? const <String, String>{});
     String playbackUrl(String value) => settings.playerForceHttps.value
         ? value.replaceFirst(RegExp('^http://'), 'https://')
         : value;
+
+    bool nativeSession() => current() && _nativeOwnsPlayback && liveStatus.value &&
+        !_roomSwitching && selectedQuality == currentQuality &&
+        selectedLine == currentLineIndex;
+
+    Future<NativeSource?> switchSource(bool quality, int index) async {
+      if (room == null || !nativeSession()) return null;
+      final q = quality ? index : selectedQuality;
+      final line = quality ? 0 : index;
+      if (q < 0 || q >= qualites.length || line < 0) return null;
+      final item = qualites[q];
+      final fresh = await currentSite.liveSite.getPlayUrls(detail: room, quality: item);
+      if (!nativeSession() || line >= fresh.urls.length) return null;
+      // Do not accidentally reuse credentials for a different header set.
+      final nextHeaders = fresh.headers ?? const <String, String>{};
+      if (headers.length != nextHeaders.length ||
+          headers.entries.any((e) => nextHeaders[e.key] != e.value)) return null;
+      final next = fresh.urls.toList(growable: false);
+      return NativeSource(playbackUrl(next[line]), q, line, next.length, () {
+        if (!nativeSession()) return;
+        selectedQuality = currentQuality = q;
+        selectedLine = currentLineIndex = line;
+        known = next;
+        playUrls.value = List<String>.of(next);
+        playHeaders = fresh.headers;
+        currentQualityInfo.value = item.quality;
+        currentLineInfo.value = '线路${line + 1}';
+        if (quality) {
+          settings.saveQualityMemory(siteId: currentSite.id,
+              qualityName: item.quality, offsetFromTop: q);
+        }
+      });
+    }
+
+    void updateStyle(int field, int value) {
+      if (!nativeSession()) return;
+      switch (field) {
+        case 0: settings.setDanmuOpacity(value.clamp(100, 1000) / 1000); break;
+        case 1: settings.setDanmuSize(value.clamp(8, 180).toDouble()); break;
+        case 2: settings.setDanmuSpeed(value.clamp(1000, 30000) / 1000); break;
+        case 3: settings.setDanmuLineCount(value.clamp(0, 40).toInt()); break;
+        case 4: settings.setDanmuArea(value.clamp(100, 1000) / 1000); break;
+      }
+    }
 
     Future<String?> douyuUrl(int attempt, {bool handoff = false}) async {
       // Do not call setPlayer()/initPlaylist(): those tear down fullscreen.
@@ -2165,7 +2214,15 @@ class LiveRoomController extends PlayerController
       await session.prepare(
         url: first ?? playbackUrl(known[selectedLine]),
         renewStream: douyu ? (attempt) => douyuUrl(attempt) : null,
-        headers: playHeaders ?? const <String, String>{},
+        headers: headers,
+        qualities: qualites.map((item) => item.quality).toList(),
+        selectedQuality: selectedQuality,
+        selectedLine: selectedLine,
+        lineCount: known.length,
+        pixelRatio: scale,
+        logicalFontSize: settings.danmuSize.value.round(),
+        selectSource: switchSource,
+        updateStyle: updateStyle,
         fontPixels: (settings.danmuSize.value * scale).round(),
         fontWeight: settings.danmuFontWeight.value * 100,
         durationMs: settings.danmuSpeed.value.toInt() * 1000,
@@ -2185,16 +2242,11 @@ class LiveRoomController extends PlayerController
       await player.stop();
       if (!current()) return;
       final result = await session.takeAndWait();
-      // A deliberate menu handoff isn't a failed player or a normal Esc.
-      wantStandardMenus = result == LinuxNativePlayer.openMenusExitCode;
-      if (result != 0 && !wantStandardMenus && current()) {
-        SmartDialog.showToast('原生播放已中断，正在恢复普通播放器');
+      if (result != 0 && current()) {
+        SmartDialog.showToast('全屏播放已中断，正在恢复直播间播放');
       }
     } catch (_) {
-      if (current()) {
-        wantStandardMenus = true;
-        SmartDialog.showToast('原生全屏不可用，使用普通播放器');
-      }
+      if (current()) SmartDialog.showToast('暂时无法进入全屏，已返回直播间');
     } finally {
       await session.close();
       if (identical(_nativePlayer, session)) {
@@ -2203,18 +2255,6 @@ class LiveRoomController extends PlayerController
         _nativeOwnsPlayback = false;
         _windowBlurredAt = null;
         _backgroundedAt = null;
-        if (wantStandardMenus && _isCurrentLoad(load) &&
-            _playbackMediaGeneration == media && !_roomSwitching &&
-            !isPlayerClosing && !_autoExitCompleting) {
-          // Use the actual room controls for quality, line and danmaku
-          // settings, without duplicating their state in the companion.
-          try {
-            if (!fullScreenState.value) await super.enterFullScreen();
-            if (_isCurrentLoad(load) && !isPlayerClosing) showControls();
-          } catch (_) {
-            if (_isCurrentLoad(load)) SmartDialog.showToast('请在直播间调整设置');
-          }
-        }
         if (restore && _isCurrentLoad(load) && !isPlayerClosing &&
             _playbackMediaGeneration == media && _nativePlayer == null) {
           try {
@@ -2227,9 +2267,6 @@ class LiveRoomController extends PlayerController
               _nativePlayer == null && !isPlayerClosing && !_autoExitCompleting) {
             try {
               await initPlaylist();
-              if (wantStandardMenus && _isCurrentLoad(load) && !isPlayerClosing) {
-                showControls();
-              }
             } catch (_) {
               if (_isCurrentLoad(load)) SmartDialog.showToast('请刷新直播间以恢复播放');
             }
@@ -2285,6 +2322,10 @@ class LiveRoomController extends PlayerController
       if (identical(_playerReopeningFuture, reopening)) {
         _playerReopeningFuture = null;
         _playerReopeningGeneration = null;
+        if (_fullscreenRequestedAtLoad == loadGeneration && _isCurrentLoad(loadGeneration)) {
+          _fullscreenRequestedAtLoad = null;
+          unawaited(_enterWhenReady(loadGeneration, _playbackMediaGeneration));
+        }
       }
     }
   }

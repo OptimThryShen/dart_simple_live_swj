@@ -3,13 +3,29 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+/// A source change is provisional until the renderer confirms a real frame.
+class NativeSource {
+  const NativeSource(
+    this.url,
+    this.quality,
+    this.line,
+    this.lines,
+    this.commit,
+  );
+  final String url;
+  final int quality;
+  final int line;
+  final int lines;
+  final void Function() commit;
+}
+
+typedef NativeSourceResolver =
+    Future<NativeSource?> Function(bool changeQuality, int index);
+
 /// The native companion lives beside the Linux runner. Only its private stdin
 /// pipe receives the stream URL, HTTP headers and already-filtered messages.
 /// No shell, on-disk queue, localhost RPC listener or separate account store.
 class LinuxNativePlayer {
-  // Matched by the explicit complete-menu action in slnp_main.cc.
-  static const openMenusExitCode = 10;
-
   LinuxNativePlayer({String? executable})
     : _executable = executable ?? _bundledExecutable;
 
@@ -29,6 +45,56 @@ class LinuxNativePlayer {
   Future<void> _writes = Future<void>.value();
   Future<void>? _closing;
   int _lastRenewal = 0;
+  int _choice = 0;
+  NativeSource? _pending;
+  String _menu = '';
+
+  Future<void> _select(
+    Process p,
+    String message,
+    NativeSourceResolver resolve,
+  ) async {
+    final fields = message.split('\t');
+    if (_closed || fields.length != 4 || !{'Q', 'L'}.contains(fields[2]))
+      return;
+    final id = int.tryParse(fields[1]);
+    final index = int.tryParse(fields[3]);
+    if (id == null ||
+        id <= _choice ||
+        index == null ||
+        index < 0 ||
+        index >= 512)
+      return;
+    _choice = id;
+    _pending = null;
+    NativeSource? target;
+    try {
+      target = await resolve(
+        fields[2] == 'Q',
+        index,
+      ).timeout(const Duration(seconds: 12));
+    } catch (_) {
+      // Keep the working stream on lookup/timeout errors.
+    }
+    if (_closed || _child != p || id != _choice) return;
+    var response = 'UNAVAILABLE\t$id\n';
+    if (target != null &&
+        _validStream(target.url) &&
+        target.quality >= 0 &&
+        target.quality < 128 &&
+        target.line >= 0 &&
+        target.line < target.lines &&
+        target.lines <= 512) {
+      _pending = target;
+      response =
+          'SOURCE\t$id\t${target.quality}\t${target.line}\t${target.lines}\t${_encode(target.url)}\n';
+    }
+    try {
+      await _write(p, response);
+    } catch (_) {
+      unawaited(close());
+    }
+  }
 
   static String _encode(String text) => base64Encode(utf8.encode(text));
 
@@ -101,6 +167,14 @@ class LinuxNativePlayer {
     required bool hardware,
     required bool visible,
     Future<String?> Function(int attempt)? renewStream,
+    List<String> qualities = const [],
+    int selectedQuality = 0,
+    int selectedLine = 0,
+    int lineCount = 1,
+    double pixelRatio = 1,
+    int logicalFontSize = 16,
+    NativeSourceResolver? selectSource,
+    void Function(int field, int value)? updateStyle,
   }) async {
     if (_closed || _child != null || !_validStream(url)) {
       throw const FormatException('Unsupported native playback request');
@@ -137,6 +211,24 @@ class LinuxNativePlayer {
       throw const FormatException('Native playback request too large');
     }
 
+    final names = qualities.take(128).map((name) {
+      final cleaned = name.replaceAll(RegExp(r'[\x00-\x1f\x7f]'), ' ').trim();
+      return cleaned.isEmpty
+          ? '默认'
+          : String.fromCharCodes(cleaned.runes.take(30));
+    }).toList();
+    if (names.isEmpty) names.add('当前画质');
+    final count = lineCount.clamp(1, 512);
+    _menu = [
+      'MENU',
+      selectedQuality.clamp(0, names.length - 1),
+      selectedLine.clamp(0, count - 1),
+      count,
+      (pixelRatio * 1000).round().clamp(250, 8000),
+      logicalFontSize.clamp(8, 180),
+      _encode(names.join('\n')),
+    ].join('\t');
+
     final process = await Process.start(
       _executable,
       const [],
@@ -152,9 +244,23 @@ class LinuxNativePlayer {
         .transform(const LineSplitter())
         .listen(
           (line) {
+            if (_closed) return;
             if (line == 'READY' && !ready.isCompleted) ready.complete(true);
             if (renewStream != null && line.startsWith('RENEW\t')) {
               unawaited(_renew(process, line, renewStream));
+            } else if (selectSource != null && line.startsWith('SELECT\t')) {
+              unawaited(_select(process, line, selectSource));
+            } else if (line.startsWith('APPLIED\t') &&
+                int.tryParse(line.substring(8)) == _choice) {
+              final change = _pending;
+              _pending = null;
+              change?.commit();
+            } else if (updateStyle != null && line.startsWith('STYLE\t')) {
+              final fields = line.split('\t');
+              if (fields.length != 3) return;
+              final field = int.tryParse(fields[1]);
+              final value = int.tryParse(fields[2]);
+              if (field != null && value != null) updateStyle(field, value);
             }
           },
           onError: (Object _) {
@@ -186,7 +292,7 @@ class LinuxNativePlayer {
   Future<int> takeAndWait() async {
     final p = _child;
     if (_closed || p == null || _taken) throw StateError('No native player');
-    await _write(p, 'TAKE\n');
+    await _write(p, 'TAKE\n$_menu\n');
     _taken = true;
     return p.exitCode;
   }
@@ -223,6 +329,7 @@ class LinuxNativePlayer {
 
   Future<void> _shutdown() async {
     _closed = true;
+    _pending = null;
     final p = _child;
     if (p == null) return;
     try {
