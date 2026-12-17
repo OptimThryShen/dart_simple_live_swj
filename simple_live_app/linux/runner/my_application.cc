@@ -21,6 +21,8 @@ G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 
 static const gchar* shortcut_key_for_event(GdkEventKey* event) {
   switch (event->hardware_keycode) {
+    case 31:
+      return "keyI";
     case 41:
       return "keyF";
     case 40:
@@ -52,6 +54,9 @@ static const gchar* shortcut_key_for_event(GdkEventKey* event) {
   }
 
   switch (event->keyval) {
+    case GDK_KEY_i:
+    case GDK_KEY_I:
+      return "keyI";
     case GDK_KEY_f:
     case GDK_KEY_F:
       return "keyF";

@@ -749,6 +749,12 @@ class MyApp extends StatelessWidget {
     if (liveRoomController == null) {
       return;
     }
+    if (liveRoomController.nativeDocked.value &&
+        (event.logicalKey == LogicalKeyboardKey.keyI ||
+            event.physicalKey == PhysicalKeyboardKey.keyI)) {
+      liveRoomController.toggleNativeStats();
+      return;
+    }
     final settings = AppSettingsController.instance;
     final logicalKeyId = event.logicalKey.keyId;
     final physicalKey = event.physicalKey;
@@ -830,7 +836,11 @@ class MyApp extends StatelessWidget {
       return;
     }
     if (matches(settings.liveRoomShortcutRefresh.value)) {
-      liveRoomController.refreshRoom();
+      if (liveRoomController.nativeDocked.value) {
+        liveRoomController.refreshPlayback();
+      } else {
+        liveRoomController.refreshRoom();
+      }
       return;
     }
     if (matches(settings.liveRoomShortcutPlayPause.value)) {
@@ -876,6 +886,10 @@ class MyApp extends StatelessWidget {
       return;
     }
     final liveRoomController = Get.find<LiveRoomController>();
+    if (physicalKeyName == 'keyI' && liveRoomController.nativeDocked.value) {
+      liveRoomController.toggleNativeStats();
+      return;
+    }
     final settings = AppSettingsController.instance;
 
     bool matchesDesktopShortcut(int shortcut) {
@@ -937,7 +951,11 @@ class MyApp extends StatelessWidget {
       return;
     }
     if (matchesDesktopShortcut(settings.liveRoomShortcutRefresh.value)) {
-      liveRoomController.refreshRoom();
+      if (liveRoomController.nativeDocked.value) {
+        liveRoomController.refreshPlayback();
+      } else {
+        liveRoomController.refreshRoom();
+      }
       return;
     }
     if (matchesDesktopShortcut(settings.liveRoomShortcutPlayPause.value)) {

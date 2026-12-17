@@ -1518,7 +1518,7 @@ class LiveRoomController extends PlayerController
       return;
     }
     listenMode.value = true;
-    if (nativeDocked.value) {
+    if (_nativePlayer != null) {
       // The listen page controls the standard audio-only player.
       unawaited(initPlaylist(embed: false));
     }
@@ -2921,6 +2921,14 @@ class LiveRoomController extends PlayerController
       Log.e("检查自动切换候选直播状态失败：${candidate.id}", StackTrace.current);
       return false;
     }
+  }
+
+  final _statsDebounce = Stopwatch();
+  void toggleNativeStats() {
+    if (!nativeDocked.value || (_statsDebounce.isRunning &&
+        _statsDebounce.elapsedMilliseconds < 220)) return;
+    _statsDebounce..reset()..start();
+    _nativePlayer?.shortcut('stats');
   }
 
   @override
