@@ -26,7 +26,11 @@ int main() {
   require(req.url == "https://example.org" && !req.live_recovery);
   Request live;
   require(!live.consume(settings));
+  require(!live.consume("EMBED\t12345") && live.parent == 12345);
   require(live.consume("OPEN\taHR0cHM6Ly9leGFtcGxlLm9yZw==\tLIVE") && live.live_recovery);
+  rejects([&] { Request r; r.consume(settings); r.consume("EMBED\t0"); });
+  rejects([&] { Request r; r.consume(settings); r.consume("EMBED\t-2"); });
+  rejects([&] { Request r; r.consume(settings); r.consume("EMBED\t1"); r.consume("EMBED\t2"); });
   rejects([&] { Request r; r.consume(settings); r.consume("OPEN\taHR0cHM6Ly9leGFtcGxlLm9yZw==\tBAD"); });
   rejects([] { stream_url("ZmlsZTovLy8="); });
   rejects([&] { req.consume(settings); });

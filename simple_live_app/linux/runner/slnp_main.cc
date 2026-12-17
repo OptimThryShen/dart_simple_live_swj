@@ -121,6 +121,8 @@ class Player {
   }
 
   void init(const Request& request) {
+    parent_ = request.parent;
+    fullscreen_ = !parent_;
     create_window();
     wake_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     require(wake_ >= 0);
@@ -137,6 +139,7 @@ class Player {
     recoverable_ = request.live_recovery;
     controls_ = std::make_unique<Controls>();
     controls_->resize(width_, height_, recoverable_);
+    controls_->fullscreen(fullscreen_);
     panel_ = std::make_unique<PlaybackPanel>();
     panel_->resize(width_, height_);
     source_ = request.url;
@@ -233,11 +236,11 @@ class Player {
       if (tick) last_present = now;
       // XPresent follows the window's actual output. If unavailable or stalled,
       // pace from the active RandR mode, never from the video FPS.
-      if (active_ && (!present_ || now - last_present > 100) && now >= next_fallback) {
+      if (mapped_ && (!present_ || now - last_present > 100) && now >= next_fallback) {
         tick = true;
         next_fallback = now + fallback_ms_;
       }
-      if (tick && active_ && !quit_) {
+      if (tick && mapped_ && !quit_) {
         const double t = (paused_ ? pause_at_ : now) - frozen_ms_;
         const bool moving = !paused_ && overlay_->advance(width_, height_, t);
         if (show_stats_ && phase_ == Phase::Playing) update_stats(now, from_present);
@@ -247,7 +250,7 @@ class Player {
       if (quit_) break;
       pollfd fds[] = {{STDIN_FILENO, POLLIN, 0}, {ConnectionNumber(display_), POLLIN, 0},
                       {wake_, POLLIN, 0}};
-      const int timeout = !active_ || (present_ && now - last_present <= 100)
+      const int timeout = !mapped_ || (present_ && now - last_present <= 100)
           ? 25 : static_cast<int>(std::clamp(std::ceil(next_fallback - now_ms()), 0., 25.));
       if (!XPending(display_)) poll(fds, 3, timeout);
     }
@@ -264,8 +267,8 @@ class Player {
     require(display_);
     const int screen = DefaultScreen(display_);
     Window root = RootWindow(display_, screen);
-    width_ = DisplayWidth(display_, screen);
-    height_ = DisplayHeight(display_, screen);
+    width_ = parent_ ? 1 : DisplayWidth(display_, screen);
+    height_ = parent_ ? 1 : DisplayHeight(display_, screen);
     // EGL also gives libmpv access to VA-API / DMA-BUF interop on Mesa.
     egl_ = eglGetDisplay(reinterpret_cast<EGLNativeDisplayType>(display_));
     require(egl_ != EGL_NO_DISPLAY && eglInitialize(egl_, nullptr, nullptr));
@@ -288,21 +291,28 @@ class Player {
     attrs.colormap = colormap_;
     attrs.event_mask = StructureNotifyMask | KeyPressMask | ButtonPressMask |
                        ButtonReleaseMask | PointerMotionMask | ExposureMask | FocusChangeMask;
-    window_ = XCreateWindow(display_, root, 0, 0, width_, height_, 0, visual->depth,
-                            InputOutput, visual->visual, CWColormap | CWEventMask, &attrs);
+    // Embedded playback is a real child of the GTK client, never an
+    // always-on-top window. Moving, minimizing and clipping follow its parent.
+    attrs.border_pixel = 0;
+    window_ = XCreateWindow(display_, parent_ ? parent_ : root, 0, 0,
+                            width_, height_, 0, visual->depth, InputOutput,
+                            visual->visual, CWColormap | CWEventMask | CWBorderPixel, &attrs);
     XFree(visual);
     surface_ = eglCreateWindowSurface(egl_, config, window_, nullptr);
     gl_ = eglCreateContext(egl_, config, EGL_NO_CONTEXT, nullptr);
     require(surface_ != EGL_NO_SURFACE && gl_ != EGL_NO_CONTEXT &&
             eglMakeCurrent(egl_, surface_, surface_, gl_));
     require(epoxy_is_desktop_gl() && epoxy_gl_version() >= 30);
-    XStoreName(display_, window_, "Simple Live - Native Fullscreen");
-    wm_delete_ = XInternAtom(display_, "WM_DELETE_WINDOW", False);
-    XSetWMProtocols(display_, window_, &wm_delete_, 1);
-    Atom fullscreen = XInternAtom(display_, "_NET_WM_STATE_FULLSCREEN", False);
-    XChangeProperty(display_, window_, XInternAtom(display_, "_NET_WM_STATE", False),
-                    XA_ATOM, 32, PropModeReplace,
-                    reinterpret_cast<unsigned char*>(&fullscreen), 1);
+    XStoreName(display_, window_, parent_ ? "Simple Live - Native Video" :
+                                         "Simple Live - Native Fullscreen");
+    if (!parent_) {
+      wm_delete_ = XInternAtom(display_, "WM_DELETE_WINDOW", False);
+      XSetWMProtocols(display_, window_, &wm_delete_, 1);
+      Atom fullscreen = XInternAtom(display_, "_NET_WM_STATE_FULLSCREEN", False);
+      XChangeProperty(display_, window_, XInternAtom(display_, "_NET_WM_STATE", False),
+                      XA_ATOM, 32, PropModeReplace,
+                      reinterpret_cast<unsigned char*>(&fullscreen), 1);
+    }
     const char zero = 0;
     Pixmap blank = XCreateBitmapFromData(display_, window_, &zero, 1, 1);
     XColor black{};
@@ -480,19 +490,63 @@ class Player {
     }
   }
 
+  void show_surface() {
+    XMapRaised(display_, window_);
+    mapped_ = true;
+    request_tick(0);
+    reveal_controls(-1,-1);
+    XFlush(display_);
+    dirty_ = true;
+  }
+  void place(const std::vector<std::string_view>& fields) {
+    require(parent_ && active_ && fields.size() == 6);
+    const int x = number(fields[1],0,32767), y = number(fields[2],0,32767);
+    const int w = number(fields[3],1,16384), h = number(fields[4],1,16384);
+    fullscreen_ = number(fields[5],0,1) != 0;
+    controls_->fullscreen(fullscreen_);
+    XMoveResizeWindow(display_,window_,x,y,w,h);
+    if (!mapped_) show_surface();
+    XFlush(display_);
+    dirty_ = true;
+  }
+  void change_mode(bool full) {
+    if (!parent_) { if (!full) quit_ = true; return; }
+    if (full == fullscreen_) return;
+    if (panel_->open()) panel_->toggle();
+    last_click_ = 0;
+    controls_->set_dragging(false);
+    // GTK owns the top-level. It toggles fullscreen and sends new bounds
+    // back without touching this process, its decoder or the current URI.
+    std::puts(full ? "FULLSCREEN" : "WINDOWED");
+    std::fflush(stdout);
+  }
   void command(const std::string& line) {
     const auto f = fields(line);
     if (line == "QUIT") { quit_ = true; return; }
     if (line == "TAKE") {
       require(ready_ && !active_);
-      XMapRaised(display_, window_);
-      XFlush(display_);
-      request_tick(0);
       flag("mute", false);
       active_ = true;
-      reveal_controls(-1, -1);
+      if (!parent_) show_surface();
       last_frame_ms_ = playing_since_ = now_ms();
       dirty_ = true;
+    } else if (f[0] == "PLACE") {
+      place(f);
+    } else if (line == "HIDE" && active_ && parent_) {
+      if (mapped_) {
+        controls_->set_dragging(false);
+        mapped_ = false;
+        XUnmapWindow(display_,window_);
+        XFlush(display_);
+      }
+    } else if (f[0] == "KEY" && f.size() == 2 && active_ && parent_) {
+      if (f[1] == "pause") key(XK_space);
+      if (f[1] == "mute") key(XK_m);
+      if (f[1] == "comments") key(XK_d);
+      if (f[1] == "up") key(XK_Up);
+      if (f[1] == "down") key(XK_Down);
+      if (f[1] == "retry") key(XK_r);
+      if (f[1] == "stats") key(XK_i);
     } else if (f[0] == "MENU" && active_) {
       panel_->configure(f);
       dirty_ = true;
@@ -539,7 +593,11 @@ class Player {
     reveal_controls(ev.x, ev.y);
     const auto hit = controls_->hit(ev.x, ev.y);
     if (ev.button != Button1 || hit != Action::Outside) last_click_ = 0;
-    if (ev.button == Button3) { quit_ = true; return; }
+    if (ev.button == Button3) {
+      if (fullscreen_) change_mode(false);
+      else { panel_->toggle(); dirty_ = true; }
+      return;
+    }
     if (panel_->open() && panel_->contains(ev.x, ev.y)) {
       last_click_ = 0;
       const int wheel = ev.button == Button4 ? 1 : (ev.button == Button5 ? -1 : 0);
@@ -572,7 +630,8 @@ class Player {
       const auto t = static_cast<uint32_t>(ev.time);
       if (last_click_ && t - last_click_ <= 400 &&
           std::abs(ev.x - click_x_) <= 12 && std::abs(ev.y - click_y_) <= 12) {
-        quit_ = true;
+        change_mode(!fullscreen_);
+        return;
       }
       last_click_ = t;
       click_x_ = ev.x;
@@ -592,7 +651,7 @@ class Player {
       case Action::Stats: key(XK_i); break;
       case Action::Retry: key(XK_r); break;
       case Action::Menus: panel_->toggle(); dirty_ = true; break;
-      case Action::Exit: quit_ = true; break;
+      case Action::Exit: change_mode(!fullscreen_); break;
       default: break;
     }
   }
@@ -600,7 +659,11 @@ class Player {
     controls_->invalidate();
     dirty_ = true;
     switch (k) {
-      case XK_Escape: case XK_q: quit_ = true; break;
+      case XK_Escape: case XK_q:
+        if (fullscreen_) change_mode(false);
+        else if (panel_->open()) panel_->toggle();
+        break;
+      case XK_f: case XK_F11: change_mode(!fullscreen_); break;
       case XK_d: overlay_->visible = !overlay_->visible; dirty_ = true; break;
       case XK_m:
         if (volume_ == 0) set_volume(30.);
@@ -646,7 +709,13 @@ class Player {
     while (XPending(display_)) {
       XEvent e;
       XNextEvent(display_, &e);
-      if (e.type == ClientMessage && static_cast<Atom>(e.xclient.data.l[0]) == wm_delete_) quit_ = true;
+      if (e.type == DestroyNotify && e.xdestroywindow.window == window_) {
+        window_ = 0;
+        quit_ = true;
+        return false;
+      }
+      if (wm_delete_ && e.type == ClientMessage &&
+          static_cast<Atom>(e.xclient.data.l[0]) == wm_delete_) quit_ = true;
       if (e.type == KeyPress) key(XLookupKeysym(&e.xkey, 0));
       if (active_ && e.type == ButtonPress) press(e.xbutton);
       if (active_ && e.type == MotionNotify) {
@@ -675,7 +744,7 @@ class Player {
       if (e.type == GenericEvent && e.xcookie.extension == present_opcode_ &&
           e.xcookie.evtype == PresentCompleteNotify && XGetEventData(display_, &e.xcookie)) {
         const auto* done = static_cast<XPresentCompleteNotifyEvent*>(e.xcookie.data);
-        if (done->kind == PresentCompleteKindNotifyMSC && done->serial_number == serial_) {
+        if (mapped_ && done->kind == PresentCompleteKindNotifyMSC && done->serial_number == serial_) {
           tick = true;
           request_tick(done->msc + 1);
         }
@@ -870,7 +939,8 @@ class Player {
   double select_deadline_ = 0;
   double volume_;
   Display* display_ = nullptr;
-  Window window_ = 0;
+  Window window_ = 0, parent_ = 0;
+  bool mapped_ = false, fullscreen_ = true;
   Colormap colormap_ = 0;
   EGLDisplay egl_ = EGL_NO_DISPLAY;
   EGLSurface surface_ = EGL_NO_SURFACE;

@@ -188,6 +188,89 @@ def check_recovery(exe, private_display, url, env):
             d.close()
 
 
+def check_embedded(exe, private_display, url, env):
+    # The X11 host mimics GTK. No top-level companion and no second load on
+    # transitions. Check decoded pixels, not just the existence of a widget.
+    d = display.Display(private_display)
+    root = d.screen().root
+    host = root.create_window(0, 0, 960, 540, 0, X.CopyFromParent,
+                              background_pixel=0x205020)
+    host.map()
+    host.set_input_focus(X.RevertToParent, X.CurrentTime)
+    d.sync()
+
+    def wait(test, label):
+        until = time.monotonic() + 3
+        while time.monotonic() < until:
+            if test():
+                return
+            time.sleep(.04)
+        raise AssertionError(label)
+
+    def expect(line):
+        assert select.select([p.stdout], [], [], 6)[0], ('timeout', line)
+        assert p.stdout.readline().decode().strip() == line, line
+
+    def geometry(x, y, w, h):
+        g = child.get_geometry()
+        return (g.x, g.y, g.width, g.height) == (x, y, w, h)
+
+    def corner():
+        return child.get_image(140, 90, 1, 1, X.ZPixmap, 0xffffff).data[2] > 180
+
+    try:
+        with subprocess.Popen([exe], env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+            try:
+                send(p, 'SLNP1\t26\t400\t4000\t600\t8\t800\t0\t0\t0\t0\t1')
+                send(p, f'EMBED\t{host.id}')
+                send(p, 'H\tX-Check\t' + encoded('a,b'))
+                send(p, 'OPEN\t' + encoded(url))
+                expect('READY')
+                child, = host.query_tree().children
+                assert child.get_attributes().map_state == X.IsUnmapped
+                send(p, 'TAKE')
+                send(p, 'PLACE\t0\t40\t640\t360\t0')
+                wait(lambda: geometry(0, 40, 640, 360) and
+                     child.get_attributes().map_state == X.IsViewable, 'no video slot')
+                wait(corner, 'missing video in the embedded surface')
+                assert root.get_image(760, 180, 1, 1, X.ZPixmap, 0xffffff).data[1] == 80
+                child.warp_pointer(230, 120)
+                for _ in range(2):
+                    xtest.fake_input(d, X.ButtonPress, 1)
+                    xtest.fake_input(d, X.ButtonRelease, 1)
+                    d.sync()
+                    time.sleep(.08)
+                expect('FULLSCREEN')
+                send(p, 'PLACE\t0\t0\t960\t540\t1')
+                wait(lambda: geometry(0, 0, 960, 540), 'fullscreen size')
+                wait(corner, 'fullscreen video lost')
+                code = d.keysym_to_keycode(XK.string_to_keysym('Escape'))
+                xtest.fake_input(d, X.KeyPress, code)
+                xtest.fake_input(d, X.KeyRelease, code)
+                d.sync()
+                expect('WINDOWED')
+                send(p, 'PLACE\t0\t40\t640\t360\t0')
+                wait(lambda: geometry(0, 40, 640, 360), 'restore size')
+                send(p, 'HIDE')
+                wait(lambda: child.get_attributes().map_state == X.IsUnmapped, 'modal not clear')
+                send(p, 'PLACE\t0\t40\t920\t480\t0')
+                wait(lambda: geometry(0, 40, 920, 480) and
+                     child.get_attributes().map_state == X.IsViewable, 'restore after dialog')
+                wait(corner, 'video did not recover')
+                assert host.query_tree().children == [child]
+                send(p, 'QUIT')
+                assert p.wait(timeout=5) == 0
+                print('PASS: same X11 child for preview, full, Esc, resize and dialog hide/show')
+            finally:
+                if p.poll() is None:
+                    p.kill()
+    finally:
+        host.destroy()
+        d.sync()
+        d.close()
+
+
 def check_mouse(exe, private_display, url, env):
     # Only send XTEST events to the private Xvfb server, never the desktop.
     d = display.Display(private_display)
@@ -355,6 +438,7 @@ def exercise(exe, private_display, url):
         # and a graceful, non-SIGKILL exit through the production pipe writer.
         subprocess.run(['dart', sys.argv[2], exe], input=(url + '\n').encode(),
                        env=env, check=True, timeout=28)
+    check_embedded(exe, private_display, url, env)
     check_mouse(exe, private_display, url, env)
     check_recovery(exe, private_display, url, env)
     d = display.Display(private_display)

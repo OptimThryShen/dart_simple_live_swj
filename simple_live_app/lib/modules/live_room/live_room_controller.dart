@@ -84,7 +84,71 @@ class LiveRoomController extends PlayerController
   LinuxNativePlayer? _nativePlayer;
   bool _nativeOwnsPlayback = false;
   bool get nativeFullscreenAvailable => LinuxNativePlayer.supported;
+  final nativeDocked = false.obs;
+  final nativeSurfaceKey = GlobalKey();
   int? _fullscreenRequestedAtLoad;
+  bool _changingNativeMode = false;
+  static const _desktopHost = MethodChannel('simple_live/desktop_shortcuts');
+
+  Future<List<int>?> _nativeHost() async {
+    if (!nativeFullscreenAvailable || listenMode.value ||
+        Platform.environment['SIMPLE_LIVE_DISABLE_EMBED'] == '1') return null;
+    try {
+      final host = await _desktopHost.invokeListMethod<int>('nativeVideoHost');
+      if (host != null && host.length == 3 && host.first > 0) return host;
+    } catch (_) {
+      // Older runners and non-X11 displays have no native client XID.
+    }
+    return null;
+  }
+
+  void _followNativeSlot(LinuxNativePlayer session, List<int> host) {
+    final binding = WidgetsBinding.instance;
+    void afterFrame(Duration _) {
+      if (_roomDisposed || isPlayerClosing || !nativeDocked.value ||
+          !identical(session, _nativePlayer)) return;
+      // Observe frames already requested by Flutter: no polling timer or
+      // continuous 4K Flutter repaints. Unmap the child for modal surfaces.
+      binding.addPostFrameCallback(afterFrame);
+      final ctx = nativeSurfaceKey.currentContext;
+      if (ctx == null || !ctx.mounted || ModalRoute.of(ctx)?.isCurrent == false ||
+          !TickerMode.of(ctx) || SmartDialog.checkExist()) {
+        session.hide();
+        return;
+      }
+      final render = ctx.findRenderObject();
+      if (render is! RenderBox || !render.attached || !render.hasSize || render.size.isEmpty) {
+        session.hide();
+        return;
+      }
+      final view = View.of(ctx);
+      final ratio = view.devicePixelRatio;
+      final origin = render.localToGlobal(Offset.zero);
+      if (!origin.isFinite) { session.hide(); return; }
+      final rect = (origin * ratio & (render.size * ratio))
+          .intersect(Offset.zero & view.physicalSize);
+      if (rect.isEmpty) { session.hide(); return; }
+      session.place(host[1] + rect.left.round(), host[2] + rect.top.round(),
+          rect.width.round(), rect.height.round(), fullScreenState.value);
+    }
+    binding.addPostFrameCallback(afterFrame);
+    binding.scheduleFrame();
+  }
+
+  Future<void> _setNativeMode(bool fullscreen) async {
+    if (_changingNativeMode || _roomDisposed || isPlayerClosing ||
+        !nativeDocked.value || fullScreenState.value == fullscreen) return;
+    _changingNativeMode = true;
+    try {
+      if (fullscreen) {
+        await super.enterFullScreen();
+      } else {
+        await exitPlayerWindowMode();
+      }
+    } finally {
+      _changingNativeMode = false;
+    }
+  }
 
   @override
   int get playbackMediaGeneration => _playbackMediaGeneration;
@@ -1454,6 +1518,10 @@ class LiveRoomController extends PlayerController
       return;
     }
     listenMode.value = true;
+    if (nativeDocked.value) {
+      // The listen page controls the standard audio-only player.
+      unawaited(initPlaylist(embed: false));
+    }
     unawaited(_applyListenVideoTrack());
     // 听直播不渲染弹幕，省流量省电；退出时重启
     liveDanmaku.stop();
@@ -1472,7 +1540,11 @@ class LiveRoomController extends PlayerController
     _cancelListenExitTimer();
     listenExitCountdown.value = 0;
     listenExitTotalMinutes.value = 0;
-    unawaited(_restoreVideoTrack());
+    if (nativeFullscreenAvailable && _nativePlayer == null && liveStatus.value) {
+      unawaited(initPlaylist());
+    } else {
+      unawaited(_restoreVideoTrack());
+    }
     if (detail.value != null) {
       liveDanmaku.start(detail.value?.danmakuData);
     }
@@ -2055,6 +2127,7 @@ class LiveRoomController extends PlayerController
     final session = _nativePlayer;
     _nativePlayer = null;
     _nativeOwnsPlayback = false;
+    if (!_roomDisposed) nativeDocked.value = false;
     await session?.close();
   }
 
@@ -2071,11 +2144,19 @@ class LiveRoomController extends PlayerController
       await super.enterFullScreen();
       return;
     }
-    if (_nativePlayer != null || _roomDisposed || isPlayerClosing) return;
+    if (_roomDisposed || isPlayerClosing) return;
+    if (nativeDocked.value) {
+      await _setNativeMode(true);
+      return;
+    }
+    if (_nativePlayer != null) {
+      _fullscreenRequestedAtLoad = _loadGeneration;
+      return;
+    }
     if (smallWindowState.value) await exitSmallWindow();
     if (_canStartNative) {
       _fullscreenRequestedAtLoad = null;
-      await openNativeFullscreen(_fullscreenScale);
+      await _startNative(_fullscreenScale);
     } else if (_playerReopeningFuture != null || playUrls.isEmpty || currentLineIndex < 0) {
       // Automatic fullscreen can arrive before the room has a stream URL.
       _fullscreenRequestedAtLoad = _loadGeneration;
@@ -2098,14 +2179,17 @@ class LiveRoomController extends PlayerController
       }
     }
     if (_isCurrentLoad(load) && media == _playbackMediaGeneration && _canStartNative) {
-      await openNativeFullscreen(_fullscreenScale);
+      await _startNative(_fullscreenScale);
     }
   }
 
-  /// Keep Flutter playing until native video is ready; then release its
-  /// decoder and connection instead of playing two streams.
-  Future<void> openNativeFullscreen(double scale) async {
-    if (!_canStartNative) return;
+  /// On X11 the native child is the first and only live connection. When
+  /// embedding is unavailable keep the old standalone fullscreen handoff.
+  Future<void> _startNative(double scale, {List<int>? host}) async {
+    final embedded = host != null;
+    if ((!embedded && !_canStartNative) || _nativePlayer != null ||
+        _roomDisposed || isPlayerClosing || !liveStatus.value ||
+        currentLineIndex < 0 || currentLineIndex >= playUrls.length) return;
     clearTransientPlayerOverlays();
     final load = _loadGeneration;
     final media = _playbackMediaGeneration;
@@ -2206,13 +2290,17 @@ class LiveRoomController extends PlayerController
 
     try {
       final douyu = currentSite.id == Constant.kDouyu;
-      final first = douyu ? await douyuUrl(1, handoff: true) : null;
-      if (!current() || !liveStatus.value || !player.state.playing ||
+      final first = douyu && !embedded ? await douyuUrl(1, handoff: true) : null;
+      if (!current() || !liveStatus.value || (!embedded && !player.state.playing) ||
           currentQuality != selectedQuality || currentLineIndex != selectedLine) {
         return;
       }
       await session.prepare(
         url: first ?? playbackUrl(known[selectedLine]),
+        parentWindow: host?.first,
+        windowMode: (full) {
+          if (current() && embedded) unawaited(_setNativeMode(full));
+        },
         renewStream: douyu ? (attempt) => douyuUrl(attempt) : null,
         headers: headers,
         qualities: qualites.map((item) => item.quality).toList(),
@@ -2235,24 +2323,38 @@ class LiveRoomController extends PlayerController
         hardware: settings.hardwareDecode.value,
         visible: showDanmakuState.value,
       );
-      if (!current() || !player.state.playing || !liveStatus.value) return;
+      if (!current() || (!embedded && !player.state.playing) || !liveStatus.value) return;
       _nativeOwnsPlayback = true;
       _playbackWatchdog?.cancel();
-      danmakuController?.clear();
-      await player.stop();
+      if (host != null) {
+        disposeDanmakuController();
+        nativeDocked.value = true;
+        _onPlaybackRecovered();
+        _followNativeSlot(session, host);
+        if (_fullscreenRequestedAtLoad == load) {
+          _fullscreenRequestedAtLoad = null;
+          unawaited(_setNativeMode(true));
+        }
+      } else {
+        danmakuController?.clear();
+        await player.stop();
+      }
       if (!current()) return;
       final result = await session.takeAndWait();
       if (result != 0 && current()) {
-        SmartDialog.showToast('全屏播放已中断，正在恢复直播间播放');
+        SmartDialog.showToast('原生播放已中断，正在恢复直播间播放');
       }
     } catch (_) {
-      if (current()) SmartDialog.showToast('暂时无法进入全屏，已返回直播间');
+      if (current()) {
+        SmartDialog.showToast(embedded ? '原生窗口不可用，正在恢复播放' : '暂时无法进入全屏，已返回直播间');
+      }
     } finally {
       await session.close();
       if (identical(_nativePlayer, session)) {
-        final restore = current() && _nativeOwnsPlayback && liveStatus.value;
+        final restore = current() && (embedded || _nativeOwnsPlayback) && liveStatus.value;
         _nativePlayer = null;
         _nativeOwnsPlayback = false;
+        if (embedded && !_roomDisposed) nativeDocked.value = false;
         _windowBlurredAt = null;
         _backgroundedAt = null;
         if (restore && _isCurrentLoad(load) && !isPlayerClosing &&
@@ -2266,7 +2368,8 @@ class LiveRoomController extends PlayerController
           if (_isCurrentLoad(load) && _playbackMediaGeneration == media &&
               _nativePlayer == null && !isPlayerClosing && !_autoExitCompleting) {
             try {
-              await initPlaylist();
+              // Do not loop back into a broken renderer after a failed spawn.
+              await initPlaylist(embed: false);
             } catch (_) {
               if (_isCurrentLoad(load)) SmartDialog.showToast('请刷新直播间以恢复播放');
             }
@@ -2276,7 +2379,7 @@ class LiveRoomController extends PlayerController
     }
   }
 
-  Future<void> initPlaylist() async {
+  Future<void> initPlaylist({bool embed = true}) async {
     final loadGeneration = _loadGeneration;
     if (_nativePlayer != null) await _cancelNativePlayback();
     if (_roomDisposed ||
@@ -2313,7 +2416,7 @@ class LiveRoomController extends PlayerController
         currentLineIndex >= playUrls.length) {
       return;
     }
-    final reopening = _openPlaylist(loadGeneration);
+    final reopening = _openPlaylist(loadGeneration, embed: embed);
     _playerReopeningGeneration = loadGeneration;
     _playerReopeningFuture = reopening;
     try {
@@ -2322,7 +2425,7 @@ class LiveRoomController extends PlayerController
       if (identical(_playerReopeningFuture, reopening)) {
         _playerReopeningFuture = null;
         _playerReopeningGeneration = null;
-        if (_fullscreenRequestedAtLoad == loadGeneration && _isCurrentLoad(loadGeneration)) {
+        if (_nativePlayer == null && _fullscreenRequestedAtLoad == loadGeneration && _isCurrentLoad(loadGeneration)) {
           _fullscreenRequestedAtLoad = null;
           unawaited(_enterWhenReady(loadGeneration, _playbackMediaGeneration));
         }
@@ -2330,7 +2433,7 @@ class LiveRoomController extends PlayerController
     }
   }
 
-  Future<void> _openPlaylist(int loadGeneration) async {
+  Future<void> _openPlaylist(int loadGeneration, {required bool embed}) async {
     final mediaGeneration = ++_playbackMediaGeneration;
     currentLineInfo.value = "线路${currentLineIndex + 1}";
     errorMsg.value = "";
@@ -2362,6 +2465,15 @@ class LiveRoomController extends PlayerController
       return;
     }
 
+    if (embed && nativeFullscreenAvailable && !listenMode.value) {
+      final host = await _nativeHost();
+      if (!_isCurrentLoad(loadGeneration) || isPlayerClosing ||
+          mediaGeneration != _playbackMediaGeneration) return;
+      if (host != null && !listenMode.value) {
+        unawaited(_startNative(_fullscreenScale, host: host));
+        return;
+      }
+    }
     final opened = await openPlaybackMedia(
       Media(
         finalUrl,
@@ -2812,13 +2924,49 @@ class LiveRoomController extends PlayerController
   }
 
   @override
+  Future<void> togglePlayPause() async {
+    if (nativeDocked.value) { _nativePlayer?.shortcut('pause'); return; }
+    await super.togglePlayPause();
+  }
+
+  @override
+  Future<void> toggleMute() async {
+    if (nativeDocked.value) { _nativePlayer?.shortcut('mute'); return; }
+    await super.toggleMute();
+  }
+
+  @override
+  Future<void> adjustDesktopPlayerVolume(int delta) async {
+    if (nativeDocked.value) {
+      if (delta != 0) _nativePlayer?.shortcut(delta > 0 ? 'up' : 'down');
+      return;
+    }
+    await super.adjustDesktopPlayerVolume(delta);
+  }
+
+  @override
+  void toggleDanmakuByShortcut() {
+    if (nativeDocked.value) { _nativePlayer?.shortcut('comments'); return; }
+    super.toggleDanmakuByShortcut();
+  }
+
+  @override
   void refreshPlayback() {
+    if (nativeDocked.value) {
+      if (site.id == Constant.kDouyu) {
+        _nativePlayer?.shortcut('retry');
+      } else {
+        unawaited(setPlayer(refreshUrls: true));
+      }
+      return;
+    }
     // 手动刷新，直接触发错误恢复流程
     mediaError("用户手动刷新");
   }
 
   /// 暂停/继续：暂停冻结画面；继续时刷新直播流回到最新画面
   Future<void> togglePlayPauseWithRefresh() async {
+    if (nativeDocked.value) { _nativePlayer?.shortcut('pause'); return; }
     if (player.state.playing) {
       await player.pause();
       return;

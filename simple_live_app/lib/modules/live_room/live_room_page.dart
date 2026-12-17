@@ -191,7 +191,7 @@ class LiveRoomPage extends GetView<LiveRoomController> {
   List<Widget> _buildDesktopOverlayButtons(BuildContext context) {
     return [
       Obx(() {
-        if (!controller.showControlsState.value) {
+        if (controller.nativeDocked.value || !controller.showControlsState.value) {
           return const SizedBox.shrink();
         }
         return Stack(
@@ -669,7 +669,53 @@ class LiveRoomPage extends GetView<LiveRoomController> {
   }
 
   Widget buildMediaPlayer() {
-    return _buildMediaPlayerContent();
+    if (!controller.nativeFullscreenAvailable) return _buildMediaPlayerContent();
+    return Obx(() {
+      if (!controller.nativeDocked.value) return _buildMediaPlayerContent();
+      final full = controller.fullScreenState.value;
+      // Keep navigation and the chat panel in Flutter, outside the native
+      // child's rectangle. The same child fills this slot in both layouts.
+      return Column(
+        children: [
+          if (!full)
+            SizedBox(
+              height: 40,
+              child: Row(
+                children: [
+                  Builder(builder: (ctx) => IconButton(
+                    tooltip: '返回',
+                    onPressed: () => _handleBack(ctx),
+                    icon: const Icon(Icons.arrow_back, size: 20),
+                  )),
+                  Expanded(child: _buildRoomTitleText()),
+                  if (controller.desktopSidePanelCollapsed.value)
+                    IconButton(
+                      tooltip: '展开聊天区',
+                      onPressed: controller.toggleDesktopSidePanel,
+                      icon: const Icon(Icons.chat_bubble_outline, size: 20),
+                    ),
+                  IconButton(
+                    tooltip: '小窗',
+                    onPressed: controller.enterSmallWindow,
+                    icon: const Icon(Icons.picture_in_picture, size: 20),
+                  ),
+                  IconButton(
+                    tooltip: '更多',
+                    onPressed: showMore,
+                    icon: const Icon(Icons.more_horiz, size: 20),
+                  ),
+                ],
+              ),
+            ),
+          Expanded(
+            child: SizedBox.expand(
+              key: controller.nativeSurfaceKey,
+              child: const ColoredBox(color: Colors.black),
+            ),
+          ),
+        ],
+      );
+    });
   }
 
   Widget _buildMediaPlayerContent({bool pipMode = false}) {

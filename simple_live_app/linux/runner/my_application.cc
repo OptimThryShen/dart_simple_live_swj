@@ -115,6 +115,33 @@ static void shortcut_method_call_cb(FlMethodChannel* channel,
                                     gpointer user_data) {
   MyApplication* self = MY_APPLICATION(user_data);
   const gchar* method = fl_method_call_get_name(method_call);
+  if (strcmp(method, "nativeVideoHost") == 0) {
+    g_autoptr(FlValue) host = fl_value_new_list();
+#ifdef GDK_WINDOWING_X11
+    GtkWindow* window = gtk_application_get_active_window(GTK_APPLICATION(self));
+    if (window == nullptr) {
+      GList* windows = gtk_application_get_windows(GTK_APPLICATION(self));
+      if (windows != nullptr) window = GTK_WINDOW(windows->data);
+    }
+    if (window != nullptr) {
+      GdkWindow* native = gtk_widget_get_window(GTK_WIDGET(window));
+      GtkWidget* view = gtk_bin_get_child(GTK_BIN(window));
+      gint dx = 0, dy = 0;
+      if (native != nullptr && GDK_IS_X11_WINDOW(native) && view != nullptr &&
+          FL_IS_VIEW(view) && gtk_widget_translate_coordinates(
+              view, GTK_WIDGET(window), 0, 0, &dx, &dy)) {
+        const int scale = gdk_window_get_scale_factor(native);
+        fl_value_append_take(host, fl_value_new_int(gdk_x11_window_get_xid(native)));
+        fl_value_append_take(host, fl_value_new_int(dx * scale));
+        fl_value_append_take(host, fl_value_new_int(dy * scale));
+      }
+    }
+#endif
+    g_autoptr(FlMethodResponse) response =
+        FL_METHOD_RESPONSE(fl_method_success_response_new(host));
+    fl_method_call_respond(method_call, response, nullptr);
+    return;
+  }
   if (strcmp(method, "setShortcutCaptureEnabled") == 0) {
     FlValue* arguments = fl_method_call_get_args(method_call);
     FlValue* enabled = nullptr;

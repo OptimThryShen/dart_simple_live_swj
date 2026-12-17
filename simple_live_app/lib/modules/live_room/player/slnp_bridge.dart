@@ -48,6 +48,46 @@ class LinuxNativePlayer {
   int _choice = 0;
   NativeSource? _pending;
   String _menu = '';
+  String _placement = 'HIDE';
+  bool _embedded = false;
+
+  // Only layout changes cross the pipe. Never forward a video or a display
+  // tick through Flutter's frame scheduler.
+  void place(int x, int y, int width, int height, bool fullscreen) {
+    if (width <= 0 || height <= 0) return hide();
+    _place(
+      'PLACE\t${x.clamp(0, 32767)}\t${y.clamp(0, 32767)}\t'
+      '${width.clamp(1, 16384)}\t${height.clamp(1, 16384)}\t${fullscreen ? 1 : 0}',
+    );
+  }
+
+  void hide() => _place('HIDE');
+
+  void _place(String next) {
+    if (_closed || !_embedded || _placement == next) return;
+    _placement = next;
+    if (_taken) _control(next);
+  }
+
+  void shortcut(String action) {
+    if (const {
+      'pause',
+      'mute',
+      'comments',
+      'up',
+      'down',
+      'stats',
+      'retry',
+    }.contains(action)) {
+      _control('KEY\t$action');
+    }
+  }
+
+  void _control(String command) {
+    final child = _child;
+    if (child == null || !_embedded || !_taken || _closed) return;
+    unawaited(_write(child, '$command\n').catchError((Object _) => close()));
+  }
 
   Future<void> _select(
     Process p,
@@ -174,6 +214,8 @@ class LinuxNativePlayer {
     double pixelRatio = 1,
     int logicalFontSize = 16,
     NativeSourceResolver? selectSource,
+    int? parentWindow,
+    void Function(bool fullscreen)? windowMode,
     void Function(int field, int value)? updateStyle,
   }) async {
     if (_closed || _child != null || !_validStream(url)) {
@@ -196,6 +238,15 @@ class LinuxNativePlayer {
           visible ? 1 : 0,
         ].join('\t'),
       );
+    if (parentWindow != null) {
+      if (parentWindow <= 0 ||
+          parentWindow > 0x7fffffff ||
+          windowMode == null) {
+        throw const FormatException('Invalid video host');
+      }
+      _embedded = true;
+      request.writeln('EMBED\t$parentWindow');
+    }
     for (final entry in headers.entries) {
       if (entry.value.isEmpty) continue;
       if (!RegExp(r'^[a-zA-Z0-9_-]{1,128}$').hasMatch(entry.key) ||
@@ -246,7 +297,11 @@ class LinuxNativePlayer {
           (line) {
             if (_closed) return;
             if (line == 'READY' && !ready.isCompleted) ready.complete(true);
-            if (renewStream != null && line.startsWith('RENEW\t')) {
+            if (_taken &&
+                _embedded &&
+                (line == 'FULLSCREEN' || line == 'WINDOWED')) {
+              windowMode?.call(line == 'FULLSCREEN');
+            } else if (renewStream != null && line.startsWith('RENEW\t')) {
               unawaited(_renew(process, line, renewStream));
             } else if (selectSource != null && line.startsWith('SELECT\t')) {
               unawaited(_select(process, line, selectSource));
@@ -292,8 +347,9 @@ class LinuxNativePlayer {
   Future<int> takeAndWait() async {
     final p = _child;
     if (_closed || p == null || _taken) throw StateError('No native player');
-    await _write(p, 'TAKE\n$_menu\n');
     _taken = true;
+    final bounds = _embedded ? '$_placement\n' : '';
+    await _write(p, 'TAKE\n$_menu\n$bounds');
     return p.exitCode;
   }
 

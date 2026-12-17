@@ -31,6 +31,9 @@ class Controls {
                  {Action::Menus, 558 + extra, 122}, {Action::Exit, 686 + extra, 124}}};
     stale_ = true;
   }
+  void fullscreen(bool value) {
+    if (value != fullscreen_) { fullscreen_ = value; invalidate(); }
+  }
   bool visible() const { return visible_; }
   bool hand() const { return visible_ && (drag_ || hover_ > Action::Panel); }
   bool dragging() const { return drag_; }
@@ -83,7 +86,7 @@ class Controls {
   std::array<Button, 8> buttons_{};
   int width_ = 822, screen_h_ = 0;
   double scale_ = 1, left_ = 0, top_ = 0, hide_at_ = 0;
-  bool stale_ = true, visible_ = false, drag_ = false;
+  bool stale_ = true, visible_ = false, drag_ = false, fullscreen_ = true;
   GLuint id_ = 0;
   Action hover_ = Action::Outside;
 
@@ -110,7 +113,7 @@ class Controls {
   }
   static void accent(cairo_t* c) { cairo_set_source_rgb(c, .42, .91, .86); }
  private:
-  static const char* hint(Action a) {
+  const char* hint(Action a) const {
     switch (a) {
       case Action::Play: return "空格 · 暂停或继续";
       case Action::Mute: return "M · 切换静音";
@@ -119,11 +122,11 @@ class Controls {
       case Action::Stats: return "I · 播放统计";
       case Action::Retry: return "R · 重新获取直播线路";
       case Action::Menus: return "画质、线路、弹幕设置";
-      case Action::Exit: return "双击画面或按 Esc 返回";
+      case Action::Exit: return fullscreen_ ? "双击画面或按 Esc 返回" : "双击画面进入全屏";
       default: return nullptr;
     }
   }
-  static void icon(cairo_t* c, Action a, const State& s) {
+  void icon(cairo_t* c, Action a, const State& s) const {
     cairo_new_path(c);  // Pango may have left a current point on a previous label.
     cairo_set_line_width(c, 1.9);
     cairo_set_line_cap(c, CAIRO_LINE_CAP_ROUND);
@@ -165,7 +168,9 @@ class Controls {
         break;
       case Action::Exit:
         for (int a : {-1,1}) for (int b : {-1,1}) {
-          segment(c,a*8,b*3,a*3,b*3); cairo_line_to(c,a*3,b*8);
+          const int corner = fullscreen_ ? 3 : 8;
+          const int end = fullscreen_ ? 8 : 3;
+          segment(c,a*end,b*corner,a*corner,b*corner); cairo_line_to(c,a*corner,b*end);
         }
         break;
       default: break;
@@ -221,7 +226,7 @@ class Controls {
         case Action::Stats: name = "统计"; break;
         case Action::Retry: name = "重连"; break;
         case Action::Menus: name = "播放设置"; break;
-        case Action::Exit: name = "退出全屏"; break;
+        case Action::Exit: name = fullscreen_ ? "退出全屏" : "全屏"; break;
         default: break;
       }
       cairo_save(c); cairo_translate(c,btn.x+btn.w*.5-(btn.w>100 ? 34 : 19),center);

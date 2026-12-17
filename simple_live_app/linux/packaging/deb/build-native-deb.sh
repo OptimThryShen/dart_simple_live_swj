@@ -84,8 +84,9 @@ printf '%s\n' \
     "Installed-Size: $size" \
     'Depends: libc6 (>= 2.38), libstdc++6 (>= 13.1), libgcc-s1, zlib1g, libgtk-3-0t64, libglib2.0-0t64, libatk1.0-0t64, libgdk-pixbuf-2.0-0, libmpv2, libasound2t64, libepoxy0, libgl1, libegl1, libglx0, libgl1-mesa-dri, libx11-6, libxpresent1, libxrandr2, libcairo2, libcairo-gobject2, libfontconfig1, libharfbuzz0b, libpango-1.0-0, libpangocairo-1.0-0, openjdk-21-jre-headless, procps, util-linux' \
     'Recommends: fonts-noto-cjk, libnotify-bin' \
-    'Description: Simple Live with native high-refresh X11 fullscreen playback' \
+    'Description: Simple Live with native high-refresh X11 playback' \
     ' Flutter live-room browser and an independent libmpv/EGL player.' \
+    ' The same renderer handles playback in the room and in fullscreen.' \
     ' Double-click to toggle fullscreen. Move the mouse for native controls.' \
     ' Set quality, stream line and scrolling comments inside the same window.' \
     ' Press Esc to return, D for comments, Space to pause and I for stats.' \

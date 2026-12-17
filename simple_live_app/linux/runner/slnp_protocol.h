@@ -95,6 +95,7 @@ inline std::string stream_url(std::string_view value) {
 struct Request {
   Settings settings;
   bool live_recovery = false;
+  uint32_t parent = 0;
   std::vector<std::string> headers;
   std::string url;
   size_t received = 0;
@@ -109,6 +110,11 @@ struct Request {
     const auto f = fields(line);
     if (first) {
       settings = Settings::parse(f);
+    } else if (f[0] == "EMBED") {
+      // The GTK application provides its own client XID once. Placement
+      // messages can resize this child but never change its parent.
+      require(f.size() == 2 && !parent);
+      parent = number(f[1], 1, 0x7fffffff);
     } else if (f[0] == "H") {
       require(f.size() == 3 && headers.size() < 64 && !f[1].empty() &&
               f[1].size() <= 128);
