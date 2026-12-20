@@ -5,6 +5,7 @@ import 'package:get/get.dart';
 import 'package:simple_live_app/app/app_style.dart';
 import 'package:simple_live_app/app/constant.dart';
 import 'package:simple_live_app/app/controller/app_settings_controller.dart';
+import 'package:simple_live_app/modules/live_room/player/slnp_bridge.dart';
 import 'package:simple_live_app/modules/settings/indexed_settings/indexed_settings_controller.dart';
 import 'package:simple_live_app/widgets/settings/settings_card.dart';
 import 'package:simple_live_app/widgets/settings/settings_menu.dart';
@@ -51,51 +52,53 @@ class PlaybackPageSettingsPage extends GetView<IndexedSettingsController> {
               ),
             ),
           ),
-          Padding(
-            padding: AppStyle.edgeInsetsA12.copyWith(top: 24),
-            child: Text(
-              "全屏长按快捷入口",
-              style: Get.textTheme.titleSmall,
-            ),
-          ),
-          SettingsCard(
-            child: Obx(
-              () => ReorderableListView(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                onReorder: controller.updateLiveRoomQuickAccessSort,
-                children: controller.liveRoomQuickAccessSort.map(
-                  (key) {
-                    final item = Constant.allLiveRoomQuickAccess[key]!;
-                    final enabled =
-                        controller.liveRoomQuickAccessEnabled.contains(key);
-                    return ListTile(
-                      key: ValueKey("quick_$key"),
-                      leading: Icon(item.iconData),
-                      title: Text(item.title),
-                      subtitle: Text(item.subtitle),
-                      visualDensity: VisualDensity.compact,
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Switch(
-                            value: enabled,
-                            onChanged: (value) {
-                              controller.setLiveRoomQuickAccessEnabled(
-                                key,
-                                value,
-                              );
-                            },
-                          ),
-                          const Icon(Icons.drag_handle),
-                        ],
-                      ),
-                    );
-                  },
-                ).toList(),
+          if (!LinuxNativePlayer.preferEmbedded) ...[
+            Padding(
+              padding: AppStyle.edgeInsetsA12.copyWith(top: 24),
+              child: Text(
+                "全屏长按快捷入口",
+                style: Get.textTheme.titleSmall,
               ),
             ),
-          ),
+            SettingsCard(
+              child: Obx(
+                () => ReorderableListView(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  onReorder: controller.updateLiveRoomQuickAccessSort,
+                  children: controller.liveRoomQuickAccessSort.map(
+                    (key) {
+                      final item = Constant.allLiveRoomQuickAccess[key]!;
+                      final enabled =
+                          controller.liveRoomQuickAccessEnabled.contains(key);
+                      return ListTile(
+                        key: ValueKey("quick_$key"),
+                        leading: Icon(item.iconData),
+                        title: Text(item.title),
+                        subtitle: Text(item.subtitle),
+                        visualDensity: VisualDensity.compact,
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Switch(
+                              value: enabled,
+                              onChanged: (value) {
+                                controller.setLiveRoomQuickAccessEnabled(
+                                  key,
+                                  value,
+                                );
+                              },
+                            ),
+                            const Icon(Icons.drag_handle),
+                          ],
+                        ),
+                      );
+                    },
+                  ).toList(),
+                ),
+              ),
+            ),
+          ],
           if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) ...[
             Padding(
               padding: AppStyle.edgeInsetsA12.copyWith(top: 24),

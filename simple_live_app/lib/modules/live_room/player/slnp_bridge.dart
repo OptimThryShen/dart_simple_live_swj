@@ -37,6 +37,10 @@ class LinuxNativePlayer {
       (Platform.environment['DISPLAY'] ?? '').isNotEmpty &&
       File(_bundledExecutable).existsSync();
 
+  // The startup UI and GTK host lookup must agree before the first frame.
+  static final bool preferEmbedded =
+      supported && Platform.environment['SIMPLE_LIVE_DISABLE_EMBED'] != '1';
+
   final String _executable;
   Process? _child;
   bool _closed = false;

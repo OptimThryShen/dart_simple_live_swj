@@ -191,7 +191,7 @@ class LiveRoomPage extends GetView<LiveRoomController> {
   List<Widget> _buildDesktopOverlayButtons(BuildContext context) {
     return [
       Obx(() {
-        if (controller.nativeDocked.value || !controller.showControlsState.value) {
+        if (controller.useNativeRoomUi || !controller.showControlsState.value) {
           return const SizedBox.shrink();
         }
         return Stack(
@@ -669,10 +669,13 @@ class LiveRoomPage extends GetView<LiveRoomController> {
   }
 
   Widget buildMediaPlayer() {
-    if (!controller.nativeFullscreenAvailable) return _buildMediaPlayerContent();
+    if (!controller.nativeFullscreenAvailable) {
+      return _buildMediaPlayerContent();
+    }
     return Obx(() {
-      if (!controller.nativeDocked.value) return _buildMediaPlayerContent();
+      if (!controller.useNativeRoomUi) return _buildMediaPlayerContent();
       final full = controller.fullScreenState.value;
+      final ready = controller.nativeDocked.value;
       // Keep navigation and the chat panel in Flutter, outside the native
       // child's rectangle. The same child fills this slot in both layouts.
       return Column(
@@ -682,11 +685,12 @@ class LiveRoomPage extends GetView<LiveRoomController> {
               height: 40,
               child: Row(
                 children: [
-                  Builder(builder: (ctx) => IconButton(
-                    tooltip: '返回',
-                    onPressed: () => _handleBack(ctx),
-                    icon: const Icon(Icons.arrow_back, size: 20),
-                  )),
+                  Builder(
+                      builder: (ctx) => IconButton(
+                            tooltip: '返回',
+                            onPressed: () => _handleBack(ctx),
+                            icon: const Icon(Icons.arrow_back, size: 20),
+                          )),
                   Expanded(child: _buildRoomTitleText()),
                   if (controller.desktopSidePanelCollapsed.value)
                     IconButton(
@@ -696,7 +700,7 @@ class LiveRoomPage extends GetView<LiveRoomController> {
                     ),
                   IconButton(
                     tooltip: '小窗',
-                    onPressed: controller.enterSmallWindow,
+                    onPressed: ready ? controller.enterSmallWindow : null,
                     icon: const Icon(Icons.picture_in_picture, size: 20),
                   ),
                   IconButton(
@@ -710,12 +714,46 @@ class LiveRoomPage extends GetView<LiveRoomController> {
           Expanded(
             child: SizedBox.expand(
               key: controller.nativeSurfaceKey,
-              child: const ColoredBox(color: Colors.black),
+              child: ColoredBox(
+                color: Colors.black,
+                child: ready ? null : _buildNativePlaceholder(full),
+              ),
             ),
           ),
         ],
       );
     });
+  }
+
+  // The native slot owns the whole playback lifecycle, including room and
+  // quality changes. There must not be a second toolbar under the X11 child.
+  Widget _buildNativePlaceholder(bool full) {
+    final offline =
+        controller.detail.value != null && !controller.liveStatus.value;
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onDoubleTap: controller.onDoubleTap,
+      child: Stack(
+        children: [
+          Center(
+            child: Text(
+              offline ? '未开播' : '正在加载直播…',
+              style: const TextStyle(color: Colors.white70, fontSize: 16),
+            ),
+          ),
+          if (full)
+            Positioned(
+              top: 8,
+              left: 8,
+              child: IconButton(
+                tooltip: '返回直播间',
+                onPressed: controller.exitPlayerWindowMode,
+                icon: const Icon(Icons.arrow_back, color: Colors.white),
+              ),
+            ),
+        ],
+      ),
+    );
   }
 
   Widget _buildMediaPlayerContent({bool pipMode = false}) {
@@ -1279,6 +1317,7 @@ class LiveRoomPage extends GetView<LiveRoomController> {
   }
 
   Widget buildSettings() {
+    final native = controller.useNativeRoomUi;
     return ListView(
       padding: AppStyle.edgeInsetsA12,
       children: [
@@ -1339,17 +1378,19 @@ class LiveRoomPage extends GetView<LiveRoomController> {
                   },
                 ),
               ),
-              AppStyle.divider,
-              Obx(
-                () => SettingsSwitch(
-                  title: "播放器中显示SC",
-                  value:
-                      AppSettingsController.instance.playershowSuperChat.value,
-                  onChanged: (e) {
-                    AppSettingsController.instance.setPlayerShowSuperChat(e);
-                  },
+              if (!native) ...[
+                AppStyle.divider,
+                Obx(
+                  () => SettingsSwitch(
+                    title: "播放器中显示SC",
+                    value: AppSettingsController
+                        .instance.playershowSuperChat.value,
+                    onChanged: (e) {
+                      AppSettingsController.instance.setPlayerShowSuperChat(e);
+                    },
+                  ),
                 ),
-              ),
+              ],
               AppStyle.divider,
               Obx(
                 () => SettingsMenu<bool>(
@@ -1380,17 +1421,19 @@ class LiveRoomPage extends GetView<LiveRoomController> {
                   },
                 ),
               ),
-              AppStyle.divider,
-              Obx(
-                () => SettingsSwitch(
-                  title: "全屏显示重点动态",
-                  subtitle: "在播放器全屏时显示当前重复弹幕摘要",
-                  value: AppSettingsController
-                      .instance.liveEventFlowOverlayEnable.value,
-                  onChanged: AppSettingsController
-                      .instance.setLiveEventFlowOverlayEnable,
+              if (!native) ...[
+                AppStyle.divider,
+                Obx(
+                  () => SettingsSwitch(
+                    title: "全屏显示重点动态",
+                    subtitle: "在播放器全屏时显示当前重复弹幕摘要",
+                    value: AppSettingsController
+                        .instance.liveEventFlowOverlayEnable.value,
+                    onChanged: AppSettingsController
+                        .instance.setLiveEventFlowOverlayEnable,
+                  ),
                 ),
-              ),
+              ],
               AppStyle.divider,
               Obx(
                 () => SettingsNumber(
@@ -1570,7 +1613,7 @@ class LiveRoomPage extends GetView<LiveRoomController> {
               ),
               AppStyle.divider,
               SettingsAction(
-                title: "弹幕设置",
+                title: native ? "高级弹幕设置" : "弹幕设置",
                 onTap: controller.showDanmuSettingsSheet,
               ),
               AppStyle.divider,
@@ -1588,11 +1631,13 @@ class LiveRoomPage extends GetView<LiveRoomController> {
                 title: "定时关闭",
                 onTap: controller.showAutoExitSheet,
               ),
-              AppStyle.divider,
-              SettingsAction(
-                title: "画面尺寸",
-                onTap: controller.showPlayerSettingsSheet,
-              ),
+              if (!native) ...[
+                AppStyle.divider,
+                SettingsAction(
+                  title: "画面尺寸",
+                  onTap: controller.showPlayerSettingsSheet,
+                ),
+              ],
             ],
           ),
         ),
@@ -1610,6 +1655,13 @@ class LiveRoomPage extends GetView<LiveRoomController> {
   }
 
   void showMore() {
+    final native = controller.useNativeRoomUi;
+    // A collapsed sidebar removes the room action row. Keep its actions
+    // reachable here in that layout, but never revive the legacy player UI.
+    final hasRoomActions =
+        native && !controller.desktopSidePanelCollapsed.value;
+    final hasCopyLink = hasRoomActions &&
+        MediaQuery.orientationOf(Get.context!) == Orientation.landscape;
     showModalBottomSheet(
       context: Get.context!,
       constraints: const BoxConstraints(
@@ -1618,52 +1670,59 @@ class LiveRoomPage extends GetView<LiveRoomController> {
       isScrollControlled: true,
       useSafeArea: true,
       builder: (context) => Utils.bottomSheetSafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+        child: ListView(
+          shrinkWrap: true,
+          padding: EdgeInsets.zero,
           children: [
-            ListTile(
-              leading: const Icon(Icons.refresh),
-              title: const Text("刷新"),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () {
-                controller.refreshRoom();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.play_circle_outline),
-              title: const Text("切换清晰度"),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () {
-                Get.back();
-                controller.showQualitySheet();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.switch_video_outlined),
-              title: const Text("切换线路"),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () {
-                Get.back();
-                controller.showPlayUrlsSheet();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.aspect_ratio_outlined),
-              title: const Text("画面尺寸"),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () {
-                Get.back();
-                controller.showPlayerSettingsSheet();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.camera_alt_outlined),
-              title: const Text("截图"),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () {
-                controller.saveScreenshot();
-              },
-            ),
+            if (!hasRoomActions)
+              ListTile(
+                leading: const Icon(Icons.refresh),
+                title: const Text("刷新"),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () {
+                  if (native) Get.back();
+                  controller.refreshRoom();
+                },
+              ),
+            // These actions read or reopen the Flutter player, not the
+            // native session. Its in-place panel and statistics own playback.
+            if (!native) ...[
+              ListTile(
+                leading: const Icon(Icons.play_circle_outline),
+                title: const Text("切换清晰度"),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () {
+                  Get.back();
+                  controller.showQualitySheet();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.switch_video_outlined),
+                title: const Text("切换线路"),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () {
+                  Get.back();
+                  controller.showPlayUrlsSheet();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.aspect_ratio_outlined),
+                title: const Text("画面尺寸"),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () {
+                  Get.back();
+                  controller.showPlayerSettingsSheet();
+                },
+              ),
+              ListTile(
+                leading: const Icon(Icons.camera_alt_outlined),
+                title: const Text("截图"),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () {
+                  controller.saveScreenshot();
+                },
+              ),
+            ],
             Visibility(
               visible: Platform.isAndroid,
               child: ListTile(
@@ -1727,24 +1786,26 @@ class LiveRoomPage extends GetView<LiveRoomController> {
                       controller.openCategoryRecommendation();
                     },
             ),
-            ListTile(
-              leading: const Icon(Icons.share_sharp),
-              title: const Text("分享直播间"),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () {
-                Get.back();
-                controller.share();
-              },
-            ),
-            ListTile(
-              leading: const Icon(Icons.copy),
-              title: const Text("复制链接"),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () {
-                Get.back();
-                controller.copyUrl();
-              },
-            ),
+            if (!hasRoomActions)
+              ListTile(
+                leading: const Icon(Icons.share_sharp),
+                title: const Text("分享直播间"),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () {
+                  Get.back();
+                  controller.share();
+                },
+              ),
+            if (!hasCopyLink)
+              ListTile(
+                leading: const Icon(Icons.copy),
+                title: const Text("复制链接"),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () {
+                  Get.back();
+                  controller.copyUrl();
+                },
+              ),
             ListTile(
               leading: const Icon(Icons.open_in_new),
               title: const Text("APP中打开"),
@@ -1754,15 +1815,16 @@ class LiveRoomPage extends GetView<LiveRoomController> {
                 controller.openNaviteAPP();
               },
             ),
-            ListTile(
-              leading: const Icon(Icons.info_outline_rounded),
-              title: const Text("播放信息"),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: () {
-                Get.back();
-                controller.showDebugInfo();
-              },
-            ),
+            if (!native)
+              ListTile(
+                leading: const Icon(Icons.info_outline_rounded),
+                title: const Text("播放信息"),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () {
+                  Get.back();
+                  controller.showDebugInfo();
+                },
+              ),
           ],
         ),
       ),

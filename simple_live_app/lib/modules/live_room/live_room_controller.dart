@@ -85,14 +85,18 @@ class LiveRoomController extends PlayerController
   bool _nativeOwnsPlayback = false;
   bool get nativeFullscreenAvailable => LinuxNativePlayer.supported;
   final nativeDocked = false.obs;
+  // A missing child is not evidence of a fallback. While the stream URL is
+  // resolving or the native decoder starts, never mount the old Video/OSD.
+  final _flutterPlayback = false.obs;
+  bool get useNativeRoomUi =>
+      !_flutterPlayback.value && LinuxNativePlayer.preferEmbedded;
   final nativeSurfaceKey = GlobalKey();
   int? _fullscreenRequestedAtLoad;
   bool _changingNativeMode = false;
   static const _desktopHost = MethodChannel('simple_live/desktop_shortcuts');
 
   Future<List<int>?> _nativeHost() async {
-    if (!nativeFullscreenAvailable || listenMode.value ||
-        Platform.environment['SIMPLE_LIVE_DISABLE_EMBED'] == '1') return null;
+    if (!LinuxNativePlayer.preferEmbedded || listenMode.value) return null;
     try {
       final host = await _desktopHost.invokeListMethod<int>('nativeVideoHost');
       if (host != null && host.length == 3 && host.first > 0) return host;
@@ -1827,6 +1831,7 @@ class LiveRoomController extends PlayerController
   /// 加载直播间信息
   void loadData() async {
     final loadGeneration = ++_loadGeneration;
+    _prepareRoomUi();
     unawaited(_cancelNativePlayback());
     final targetSite = site;
     final targetRoomId = roomId;
@@ -2099,6 +2104,11 @@ class LiveRoomController extends PlayerController
     currentLineInfo.value = "";
     currentLineIndex = -1;
     if (!await _reloadPlayUrls(resetLine: true)) {
+      // Do not leave the startup placeholder showing forever on an empty URL list.
+      if (_isCurrentLoad(loadGeneration) && useNativeRoomUi && liveStatus.value) {
+        error = CoreError('无法读取播放地址，请刷新直播间');
+        loadError.value = true;
+      }
       return;
     }
     if (!_isCurrentLoad(loadGeneration)) {
@@ -2121,6 +2131,16 @@ class LiveRoomController extends PlayerController
     // Also called directly on desktop shutdown, before GetX disposes the room.
     if (_nativePlayer != null) await _cancelNativePlayback();
     await super.closePlayerResources();
+  }
+
+  void _prepareRoomUi() {
+    if (!LinuxNativePlayer.preferEmbedded ||
+        !_flutterPlayback.value ||
+        listenMode.value ||
+        _roomDisposed ||
+        isPlayerClosing) return;
+    disposeDanmakuController();
+    _flutterPlayback.value = false;
   }
 
   Future<void> _cancelNativePlayback() async {
@@ -2470,9 +2490,19 @@ class LiveRoomController extends PlayerController
       if (!_isCurrentLoad(loadGeneration) || isPlayerClosing ||
           mediaGeneration != _playbackMediaGeneration) return;
       if (host != null && !listenMode.value) {
+        _prepareRoomUi();
         unawaited(_startNative(_fullscreenScale, host: host));
         return;
       }
+    }
+    // Only an actual compatibility / audio-only session needs media_kit's
+    // widget. Give it one frame to attach its video output before opening.
+    if (useNativeRoomUi) {
+      _flutterPlayback.value = true;
+      await WidgetsBinding.instance.endOfFrame;
+      if (!_isCurrentLoad(loadGeneration) ||
+          isPlayerClosing ||
+          mediaGeneration != _playbackMediaGeneration) return;
     }
     final opened = await openPlaybackMedia(
       Media(
