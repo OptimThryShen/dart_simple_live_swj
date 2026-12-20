@@ -19,6 +19,10 @@ struct _MyApplication {
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 
+// Must match both Icon and StartupWMClass in simple-live-native.desktop.
+// Keep APPLICATION_ID and g_get_prgname() unchanged for the existing profile.
+static constexpr char kDesktopId[] = "simple-live-native";
+
 static const gchar* shortcut_key_for_event(GdkEventKey* event) {
   switch (event->hardware_keycode) {
     case 31:
@@ -176,8 +180,12 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
 // Implements GApplication::activate.
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
+  // GTK copies the program class when constructing a window. Set it before
+  // creating the toplevel, so the taskbar identifies it on its first map.
+  gdk_set_program_class(kDesktopId);
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
+  gtk_window_set_icon_name(window, kDesktopId);
 
   // Use a header bar when running in GNOME as this is the common style used
   // by applications and is the setup most users will be using (e.g. Ubuntu
@@ -306,10 +314,8 @@ static void my_application_init(MyApplication* self) {
 }
 
 MyApplication* my_application_new() {
-  // Set the program name to the application ID, which helps various systems
-  // like GTK and desktop environments map this running application to its
-  // corresponding .desktop file. This ensures better integration by allowing
-  // the application to be recognized beyond the binary name.
+  // The application ID also names the data directory. Taskbar integration
+  // uses kDesktopId separately so package upgrades never move user data.
   g_set_prgname(APPLICATION_ID);
 
   return MY_APPLICATION(g_object_new(my_application_get_type(),

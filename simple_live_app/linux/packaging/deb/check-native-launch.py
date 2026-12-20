@@ -9,7 +9,29 @@ import subprocess
 import tempfile
 import time
 
-from Xlib import X, display, protocol
+from Xlib import X, Xatom, display, protocol
+
+
+def check_taskbar(conn, win, desktop):
+    # Check the real pre-map properties emitted by GTK, not just the desktop
+    # file. Neither a generic gear nor a second, unmatched taskbar app is OK.
+    wm_class = win.get_wm_class()
+    assert wm_class and wm_class[1] == desktop['StartupWMClass'] == 'simple-live-native'
+    assert desktop['Icon'] == 'simple-live-native'
+    prop = win.get_full_property(conn.intern_atom('_NET_WM_ICON'), Xatom.CARDINAL)
+    assert prop is not None and prop.format == 32, 'no GTK window icon'
+    data = prop.value
+    offset, visible = 0, False
+    while offset < len(data):
+        width, height = data[offset:offset + 2]
+        offset += 2
+        end = offset + width * height
+        assert width > 0 and height > 0 and end <= len(data)
+        if width >= 32 and height >= 32:
+            visible |= any(pixel >> 24 for pixel in data[offset:end])
+        offset = end
+    assert visible, 'empty or fully transparent window icon'
+    print('PASS: taskbar class, desktop association and nonempty X11 window icon')
 
 
 def check():
@@ -55,6 +77,8 @@ def check():
                            if w.get_attributes().map_state == X.IsViewable and
                            w.get_geometry().width >= 200 and w.get_geometry().height >= 150]
                 win = max(windows, key=lambda w: w.get_geometry().width)
+                check_taskbar(conn, win, config['Desktop Entry'])
+                assert (Path(folder, 'data', 'com.xycz.simple_live_app', 'localstorage.hive')).is_file()
                 close = protocol.event.ClientMessage(
                     window=win, client_type=conn.intern_atom('WM_PROTOCOLS'),
                     data=(32, [conn.intern_atom('WM_DELETE_WINDOW'), X.CurrentTime, 0, 0, 0]))

@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 from Xlib import X, XK, display
-from Xlib.ext import xtest
+from Xlib.ext import composite, xtest
 
 
 def encoded(s):
@@ -195,9 +195,15 @@ def check_embedded(exe, private_display, url, env):
     root = d.screen().root
     host = root.create_window(0, 0, 960, 540, 0, X.CopyFromParent,
                               background_pixel=0x205020)
+    # On this private Xvfb display, simulate a compositor taking a window
+    # thumbnail. A child can be visible even if its host backing is blank.
+    assert d.has_extension('Composite')
+    d.composite_query_version()
+    host.composite_redirect_window(composite.RedirectAutomatic)
     host.map()
     host.set_input_focus(X.RevertToParent, X.CurrentTime)
     d.sync()
+    preview = host.composite_name_window_pixmap()
 
     def wait(test, label):
         until = time.monotonic() + 3
@@ -218,6 +224,13 @@ def check_embedded(exe, private_display, url, env):
     def corner():
         return child.get_image(140, 90, 1, 1, X.ZPixmap, 0xffffff).data[2] > 180
 
+    def preview_has_video():
+        g = child.get_geometry()
+        x = g.x + g.width // 2
+        top = preview.get_image(x, g.y + g.height // 4, 1, 1, X.ZPixmap, 0xffffff)
+        bottom = preview.get_image(x, g.y + 3 * g.height // 4, 1, 1, X.ZPixmap, 0xffffff)
+        return top.data[2] > 180 and bottom.data[0] > 180
+
     try:
         with subprocess.Popen([exe], env=env, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
@@ -234,6 +247,7 @@ def check_embedded(exe, private_display, url, env):
                 wait(lambda: geometry(0, 40, 640, 360) and
                      child.get_attributes().map_state == X.IsViewable, 'no video slot')
                 wait(corner, 'missing video in the embedded surface')
+                wait(preview_has_video, 'missing video from window thumbnail')
                 assert root.get_image(760, 180, 1, 1, X.ZPixmap, 0xffffff).data[1] == 80
                 child.warp_pointer(230, 120)
                 for _ in range(2):
@@ -245,6 +259,7 @@ def check_embedded(exe, private_display, url, env):
                 send(p, 'PLACE\t0\t0\t960\t540\t1')
                 wait(lambda: geometry(0, 0, 960, 540), 'fullscreen size')
                 wait(corner, 'fullscreen video lost')
+                wait(preview_has_video, 'missing fullscreen thumbnail')
                 code = d.keysym_to_keycode(XK.string_to_keysym('Escape'))
                 xtest.fake_input(d, X.KeyPress, code)
                 xtest.fake_input(d, X.KeyRelease, code)
@@ -258,7 +273,9 @@ def check_embedded(exe, private_display, url, env):
                 wait(lambda: geometry(0, 40, 920, 480) and
                      child.get_attributes().map_state == X.IsViewable, 'restore after dialog')
                 wait(corner, 'video did not recover')
+                wait(preview_has_video, 'thumbnail lost after unmap/remap')
                 assert host.query_tree().children == [child]
+                print('PASS: XComposite preview contains both halves of the video')
                 send(p, 'QUIT')
                 assert p.wait(timeout=5) == 0
                 print('PASS: same X11 child for preview, full, Esc, resize and dialog hide/show')
@@ -266,6 +283,7 @@ def check_embedded(exe, private_display, url, env):
                 if p.poll() is None:
                     p.kill()
     finally:
+        preview.free()
         host.destroy()
         d.sync()
         d.close()
@@ -311,6 +329,7 @@ def check_mouse(exe, private_display, url, env):
                             break
                         time.sleep(.04)
                     win, = windows
+                    assert win.get_wm_class() == ('simple-live-native', 'simple-live-native')
                     move(460, 240)
                     if action == 'exit':
                         shown = bar()

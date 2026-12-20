@@ -10,6 +10,7 @@ Comment[zh_CN]=窗口和全屏共用原生播放器，双击切换全屏，移�
 Exec=/usr/bin/simple-live-native
 TryExec=/usr/bin/simple-live-native
 Icon=simple-live-native
+StartupWMClass=simple-live-native
 Terminal=false
 StartupNotify=false
 Categories=AudioVideo;Video;

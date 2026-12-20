@@ -306,6 +306,11 @@ class Player {
     XStoreName(display_, window_, parent_ ? "Simple Live - Native Video" :
                                          "Simple Live - Native Fullscreen");
     if (!parent_) {
+      // Only the compatibility fullscreen path maps a separate toplevel.
+      // Have the panel group it with the GTK launcher, not an unknown app.
+      char desktop_id[] = "simple-live-native";
+      XClassHint hint{desktop_id, desktop_id};
+      XSetClassHint(display_, window_, &hint);
       wm_delete_ = XInternAtom(display_, "WM_DELETE_WINDOW", False);
       XSetWMProtocols(display_, window_, &wm_delete_, 1);
       Atom fullscreen = XInternAtom(display_, "_NET_WM_STATE_FULLSCREEN", False);
